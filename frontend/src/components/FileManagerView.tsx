@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Folder, FileText, ArrowUp, FolderPlus, Trash2, Download, Upload } from 'lucide-react';
+import { Folder, FileText, ArrowUp, FolderPlus, Trash2, Download, Upload, Pencil } from 'lucide-react';
 import { FileEntry, ServerNode } from '../types';
 import { apiFetch, formatBytes } from '../api';
 
@@ -15,7 +15,10 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
   onSelectServer,
 }) => {
   const targetId = selectedServerId ?? servers[0]?.id ?? null;
-  const [currentPath, setCurrentPath] = useState('C:\\');
+  const targetServer = servers.find((s) => s.id === targetId);
+  const isWindows = targetServer?.os_name?.toLowerCase().includes('windows') ?? false;
+  const defaultRoot = isWindows ? 'C:\\' : '/';
+  const [currentPath, setCurrentPath] = useState(defaultRoot);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -48,9 +51,10 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
 
   useEffect(() => {
     if (targetId) {
-      loadDir(currentPath);
+      setCurrentPath(defaultRoot);
+      loadDir(defaultRoot);
     }
-  }, [targetId]);
+  }, [targetId, defaultRoot]);
 
   const goUp = () => {
     const sep = currentPath.includes('\\') ? '\\' : '/';
@@ -106,19 +110,54 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !targetId) return;
-    const buf = await file.arrayBuffer();
-    const b64 = btoa(String.fromCharCode(...new Uint8Array(buf)));
-    const sep = currentPath.includes('\\') ? '\\' : '/';
-    const targetPath = currentPath.endsWith(sep) ? currentPath + file.name : currentPath + sep + file.name;
+  const handleRename = async (entry: FileEntry) => {
+    if (!targetId) return;
+    const input = prompt('Новое имя или полный путь (для перемещения):', entry.name);
+    if (!input || input === entry.name || input === entry.path) return;
+    let newPath = input;
+    if (!input.includes('/') && !input.includes('\\')) {
+      const sep = entry.path.includes('\\') ? '\\' : '/';
+      const idx = entry.path.lastIndexOf(sep);
+      const parent = idx >= 0 ? entry.path.slice(0, idx + 1) : '';
+      newPath = parent + input;
+    }
     const res = await apiFetch<{ ok: boolean; error?: string }>(`/api/servers/${targetId}/files`, {
       method: 'POST',
-      body: JSON.stringify({ op: 'write', path: targetPath, data_b64: b64 }),
+      body: JSON.stringify({ op: 'rename', path: entry.path, new_path: newPath }),
     });
-    if (!res.ok) setError(res.error || 'Ошибка загрузки');
-    else loadDir(currentPath);
+    if (!res.ok) {
+      setError(res.error || 'Ошибка переименования/перемещения');
+    } else {
+      loadDir(currentPath);
+    }
+  };
+
+  const handleUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file || !targetId) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const b64 = result.includes(',') ? result.split(',')[1] : result;
+        const sep = currentPath.includes('\\') ? '\\' : '/';
+        const targetPath = currentPath.endsWith(sep) ? currentPath + file.name : currentPath + sep + file.name;
+        const res = await apiFetch<{ ok: boolean; error?: string }>(`/api/servers/${targetId}/files`, {
+          method: 'POST',
+          body: JSON.stringify({ op: 'write', path: targetPath, data_b64: b64 }),
+        });
+        if (!res.ok) setError(res.error || 'Ошибка загрузки');
+        else loadDir(currentPath);
+      } finally {
+        input.value = '';
+      }
+    };
+    reader.onerror = () => {
+      setError('Не удалось прочитать файл');
+      input.value = '';
+    };
+    reader.readAsDataURL(file);
   };
 
   return (
@@ -232,6 +271,13 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
                           <Download className="h-3.5 w-3.5" />
                         </button>
                       )}
+                      <button
+                        onClick={() => handleRename(entry)}
+                        title="Переименовать"
+                        className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-100"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
                       <button
                         onClick={() => handleDelete(entry)}
                         title="Удалить"

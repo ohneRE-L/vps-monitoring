@@ -36,14 +36,23 @@ type Envelope struct {
 
 // AgentHello is sent upon agent WebSocket handshake.
 type AgentHello struct {
-	AgentUID    string `json:"agent_uid"`
-	Version     string `json:"version"`
-	Hostname    string `json:"hostname"`
-	OSName      string `json:"os_name"`
-	OSVersion   string `json:"os_version"`
-	CPUCores    int    `json:"cpu_cores"`
-	MemTotalMB  int64  `json:"mem_total_mb"`
-	ListenIP    string `json:"listen_ip"`
+	AgentUID      string `json:"agent_uid"`
+	Version       string `json:"version"`
+	Hostname      string `json:"hostname"`
+	OSName        string `json:"os_name"`
+	OSVersion     string `json:"os_version"`
+	KernelVersion string `json:"kernel_version,omitempty"`
+	CPUCores      int    `json:"cpu_cores"`
+	MemTotalMB    int64  `json:"mem_total_mb"`
+	ListenIP      string `json:"listen_ip"`
+}
+
+// DiskPartition represents usage statistics for a mounted disk partition.
+type DiskPartition struct {
+	Mountpoint  string  `json:"mountpoint"`
+	UsedGB      float64 `json:"used_gb"`
+	TotalGB     float64 `json:"total_gb"`
+	UsedPercent float64 `json:"used_percent"`
 }
 
 // ProcessInfo represents a lightweight process snapshot.
@@ -69,18 +78,19 @@ type TelemetryPayload struct {
 	MemPercent    float64       `json:"mem_percent"`
 	SwapUsedMB    float64       `json:"swap_used_mb"`
 	SwapTotalMB   float64       `json:"swap_total_mb"`
-	DiskUsedGB    float64       `json:"disk_used_gb"`
-	DiskTotalGB   float64       `json:"disk_total_gb"`
-	DiskPercent   float64       `json:"disk_percent"`
-	DiskReadMBps  float64       `json:"disk_read_mbps"`
-	DiskWriteMBps float64       `json:"disk_write_mbps"`
-	NetRxMBps     float64       `json:"net_rx_mbps"`
-	NetTxMBps     float64       `json:"net_tx_mbps"`
-	NetRxPackets  uint64        `json:"net_rx_packets"`
-	NetTxPackets  uint64        `json:"net_tx_packets"`
-	ProcessCount  int           `json:"process_count"`
-	UptimeSec     uint64        `json:"uptime_sec"`
-	TopProcesses  []ProcessInfo `json:"top_processes,omitempty"`
+	DiskUsedGB    float64         `json:"disk_used_gb"`
+	DiskTotalGB   float64         `json:"disk_total_gb"`
+	DiskPercent   float64         `json:"disk_percent"`
+	Disks         []DiskPartition `json:"disks,omitempty"`
+	DiskReadMBps  float64         `json:"disk_read_mbps"`
+	DiskWriteMBps float64         `json:"disk_write_mbps"`
+	NetRxMBps     float64         `json:"net_rx_mbps"`
+	NetTxMBps     float64         `json:"net_tx_mbps"`
+	NetRxPackets  uint64          `json:"net_rx_packets"`
+	NetTxPackets  uint64          `json:"net_tx_packets"`
+	ProcessCount  int             `json:"process_count"`
+	UptimeSec     uint64          `json:"uptime_sec"`
+	TopProcesses  []ProcessInfo   `json:"top_processes,omitempty"`
 }
 
 // ExecCommandRequest is sent from server to agent.

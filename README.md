@@ -13,6 +13,11 @@
 
 ## Быстрый старт
 
+### Вариант 1: Через консольное меню (Windows)
+Запустите [start.bat](start.bat) (или `pwsh -File start.ps1`) и выберите пункт **1** для запуска PostgreSQL, центрального сервера, локального агента и открытия веб-панели.
+
+### Вариант 2: Вручную
+
 1. **База данных PostgreSQL**:
    ```bash
    docker compose up -d postgres
@@ -29,7 +34,17 @@
    ```bash
    go run ./agent -server ws://localhost:8080/ws/agent -uid vps-local-01 -token dev-agent-token
    ```
-5. **Сборка автономного статического бинарника агента для Linux**:
+5. **Быстрая установка агента на Linux-сервер в одну команду (`systemd`)**:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install-agent.sh | sudo bash -s -- \
+     -s ws://<IP_ЦЕНТРАЛЬНОГО_СЕРВЕРА>:8090/ws/agent \
+     -u <AGENT_UID> \
+     -t <AGENT_TOKEN> \
+     -l <IP_ЭТОГО_СЕРВЕРА>
+   ```
+   Скрипт скачает `server-agent-linux` из последнего релиза GitHub, создаст `/etc/server-agent/agent.env` (`chmod 600`) и запустит службу `server-agent.service` с квотами `CPUQuota=20%`, `MemoryMax=64M`, `GOMAXPROCS=1`, `GOMEMLIMIT=45MiB`.
+
+6. **Ручная сборка автономного статического бинарника агента для Linux**:
    ```bash
    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/server-agent ./agent
    ```

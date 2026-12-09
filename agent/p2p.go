@@ -55,6 +55,13 @@ func generateEphemeralTLSCert() (tls.Certificate, string, error) {
 // StartP2PReceiver opens a one-shot TLS listener on an ephemeral port, verifies the session token,
 // receives the file stream directly from the source agent, and verifies SHA-256 integrity.
 func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn func(shared.P2PStatusUpdate)) shared.P2PListenReady {
+	if isProtectedPath(req.TargetPath) {
+		return shared.P2PListenReady{
+			TransferID: req.TransferID,
+			Error:      fmt.Sprintf("refused: %s is a protected system path", filepath.Clean(req.TargetPath)),
+		}
+	}
+
 	cert, fp, err := generateEphemeralTLSCert()
 	if err != nil {
 		return shared.P2PListenReady{TransferID: req.TransferID, Error: err.Error()}

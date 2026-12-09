@@ -8,8 +8,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/smtp"
+	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,12 +45,15 @@ func (g *GatewayConfig) Update(tgToken, tgChat, smtpHost, email string) {
 	g.AlertEmail = email
 }
 
+type ServiceRunner func(ctx context.Context, serverID int, serviceName string) (string, float64, string)
+
 type MonitorWorker struct {
-	pool       *pgxpool.Pool
-	clients    *ws.ClientHub
-	gateway    *GatewayConfig
-	cooldownMu sync.Mutex
-	cooldowns  map[string]time.Time
+	pool          *pgxpool.Pool
+	clients       *ws.ClientHub
+	gateway       *GatewayConfig
+	serviceRunner ServiceRunner
+	cooldownMu    sync.Mutex
+	cooldowns     map[string]time.Time
 }
 
 func NewMonitorWorker(pool *pgxpool.Pool, clients *ws.ClientHub, gateway *GatewayConfig) *MonitorWorker {
@@ -57,6 +63,10 @@ func NewMonitorWorker(pool *pgxpool.Pool, clients *ws.ClientHub, gateway *Gatewa
 		gateway:   gateway,
 		cooldowns: make(map[string]time.Time),
 	}
+}
+
+func (m *MonitorWorker) SetServiceRunner(fn ServiceRunner) {
+	m.serviceRunner = fn
 }
 
 func (m *MonitorWorker) Start(ctx context.Context) {
@@ -96,6 +106,34 @@ func (m *MonitorWorker) TriggerAlert(ctx context.Context, serverID int, serverNa
 	})
 
 	go m.sendTelegram(message)
+	go m.sendEmail(message)
+}
+
+func (m *MonitorWorker) sendEmail(text string) {
+	_, _, smtpHost, toEmail := m.gateway.Get()
+	if smtpHost == "" || toEmail == "" {
+		return
+	}
+	hostOnly, _, err := net.SplitHostPort(smtpHost)
+	if err != nil {
+		hostOnly = smtpHost
+		smtpHost = net.JoinHostPort(smtpHost, "587")
+	}
+	from := os.Getenv("SMTP_FROM")
+	if from == "" {
+		from = "alerts@infrapulse.local"
+	}
+	var smtpAuth smtp.Auth
+	if user, pass := os.Getenv("SMTP_USER"), os.Getenv("SMTP_PASS"); user != "" {
+		smtpAuth = smtp.PlainAuth("", user, pass, hostOnly)
+	}
+	msg := []byte(fmt.Sprintf(
+		"From: %s\r\nTo: %s\r\nSubject: [InfraPulse] Alert\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n",
+		from, toEmail, text,
+	))
+	if err := smtp.SendMail(smtpHost, smtpAuth, from, []string{toEmail}, msg); err != nil {
+		log.Printf("[alerts] smtp send error: %v", err)
+	}
 }
 
 func (m *MonitorWorker) sendTelegram(text string) {
@@ -132,11 +170,21 @@ func (m *MonitorWorker) checksLoop(ctx context.Context) {
 }
 
 func (m *MonitorWorker) runAllChecks(ctx context.Context) {
-	rows, err := m.pool.Query(ctx, `
+	m.RunChecks(ctx, 0)
+}
+
+func (m *MonitorWorker) RunChecks(ctx context.Context, onlyServerID int) {
+	query := `
 		SELECT c.id, c.server_id, s.name, c.check_type, c.target, c.port
 		FROM checks c
 		JOIN servers s ON s.id = c.server_id
-	`)
+	`
+	var args []any
+	if onlyServerID > 0 {
+		query += ` WHERE c.server_id = $1`
+		args = append(args, onlyServerID)
+	}
+	rows, err := m.pool.Query(ctx, query, args...)
 	if err != nil {
 		return
 	}
@@ -158,15 +206,34 @@ func (m *MonitorWorker) runAllChecks(ctx context.Context) {
 		}
 	}
 
+	failedServers := make(map[int]bool)
 	for _, c := range list {
-		status, latency, errMsg := executeCheck(c.checkType, c.target, c.port)
+		var status string
+		var latency float64
+		var errMsg string
+		if c.checkType == "service" && m.serviceRunner != nil {
+			status, latency, errMsg = m.serviceRunner(ctx, c.serverID, c.target)
+		} else {
+			status, latency, errMsg = executeCheck(c.checkType, c.target, c.port)
+		}
 		_, _ = m.pool.Exec(ctx, `
 			UPDATE checks SET status = $2, latency_ms = $3, error_message = $4, last_checked_at = NOW()
 			WHERE id = $1
 		`, c.id, status, latency, errMsg)
 		if status == "fail" {
+			failedServers[c.serverID] = true
 			m.TriggerAlert(ctx, c.serverID, c.serverName, "check_"+c.checkType, "warning", 0, 1,
 				fmt.Sprintf("%s: сбой проверки %s (%s): %s", c.serverName, c.checkType, c.target, errMsg))
+		}
+	}
+
+	for sid := range failedServers {
+		tag, err := m.pool.Exec(ctx, `UPDATE servers SET status = 'warning', updated_at = NOW() WHERE id = $1 AND status = 'online'`, sid)
+		if err == nil && tag.RowsAffected() > 0 {
+			m.clients.Broadcast(shared.Envelope{
+				Type:    shared.MsgServerStatus,
+				Payload: map[string]any{"server_id": sid, "status": "warning"},
+			})
 		}
 	}
 }
@@ -185,8 +252,12 @@ func executeCheck(checkType, target string, port int) (string, float64, string) 
 		return "ok", lat, ""
 
 	case "http":
+		urlTarget := strings.TrimSpace(target)
+		if !strings.HasPrefix(urlTarget, "http://") && !strings.HasPrefix(urlTarget, "https://") {
+			urlTarget = "https://" + urlTarget
+		}
 		client := &http.Client{Timeout: 4 * time.Second}
-		resp, err := client.Get(target)
+		resp, err := client.Get(urlTarget)
 		lat := float64(time.Since(start).Milliseconds())
 		if err != nil {
 			return "fail", lat, err.Error()

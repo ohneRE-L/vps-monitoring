@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,6 +36,7 @@ func NewCollector() *Collector {
 			New: func() any {
 				return &shared.TelemetryPayload{
 					PerCoreCPU:   make([]float64, 0, runtime.NumCPU()),
+					Disks:        make([]shared.DiskPartition, 0, 4),
 					TopProcesses: make([]shared.ProcessInfo, 0, 10),
 				}
 			},
@@ -44,6 +47,7 @@ func NewCollector() *Collector {
 func (c *Collector) Acquire() *shared.TelemetryPayload {
 	p := c.pool.Get().(*shared.TelemetryPayload)
 	p.PerCoreCPU = p.PerCoreCPU[:0]
+	p.Disks = p.Disks[:0]
 	p.TopProcesses = p.TopProcesses[:0]
 	return p
 }
@@ -62,6 +66,7 @@ func (c *Collector) HostInfo() shared.AgentHello {
 	hostname := "unknown"
 	osName := runtime.GOOS
 	osVer := runtime.GOARCH
+	kernelVer := ""
 	if hi != nil {
 		if hi.Hostname != "" {
 			hostname = hi.Hostname
@@ -72,6 +77,10 @@ func (c *Collector) HostInfo() shared.AgentHello {
 		if hi.PlatformVersion != "" {
 			osVer = hi.PlatformVersion
 		}
+		if hi.KernelVersion != "" {
+			kernelVer = hi.KernelVersion
+			osVer = fmt.Sprintf("%s (kernel %s)", osVer, kernelVer)
+		}
 	}
 	var memMB int64
 	if vm != nil {
@@ -79,12 +88,13 @@ func (c *Collector) HostInfo() shared.AgentHello {
 	}
 
 	return shared.AgentHello{
-		Version:    "1.0.0",
-		Hostname:   hostname,
-		OSName:     osName,
-		OSVersion:  osVer,
-		CPUCores:   cores,
-		MemTotalMB: memMB,
+		Version:       "1.0.0",
+		Hostname:      hostname,
+		OSName:        osName,
+		OSVersion:     osVer,
+		KernelVersion: kernelVer,
+		CPUCores:      cores,
+		MemTotalMB:    memMB,
 	}
 }
 
@@ -119,7 +129,7 @@ func (c *Collector) Collect() *shared.TelemetryPayload {
 		p.SwapTotalMB = round2(float64(sw.Total) / (1024 * 1024))
 	}
 
-	// Disk usage (root or C:\)
+	// Disk usage (root/C:\ summary + all mounted partitions)
 	rootPath := "/"
 	if runtime.GOOS == "windows" {
 		rootPath = "C:\\"
@@ -128,6 +138,27 @@ func (c *Collector) Collect() *shared.TelemetryPayload {
 		p.DiskUsedGB = round2(float64(du.Used) / (1024 * 1024 * 1024))
 		p.DiskTotalGB = round2(float64(du.Total) / (1024 * 1024 * 1024))
 		p.DiskPercent = round2(du.UsedPercent)
+	}
+	if parts, err := disk.Partitions(false); err == nil {
+		seen := make(map[string]bool, len(parts))
+		for _, part := range parts {
+			mp := part.Mountpoint
+			if mp == "" || seen[mp] {
+				continue
+			}
+			if runtime.GOOS != "windows" && (strings.HasPrefix(mp, "/snap") || strings.HasPrefix(mp, "/run") || strings.HasPrefix(mp, "/sys") || strings.HasPrefix(mp, "/proc") || strings.HasPrefix(mp, "/dev")) {
+				continue
+			}
+			seen[mp] = true
+			if du, err := disk.Usage(mp); err == nil && du != nil && du.Total > 0 {
+				p.Disks = append(p.Disks, shared.DiskPartition{
+					Mountpoint:  mp,
+					UsedGB:      round2(float64(du.Used) / (1024 * 1024 * 1024)),
+					TotalGB:     round2(float64(du.Total) / (1024 * 1024 * 1024)),
+					UsedPercent: round2(du.UsedPercent),
+				})
+			}
+		}
 	}
 
 	// Disk I/O rates

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Plus, Terminal, FolderOpen, CheckCircle2, XCircle, Clock } from 'lucide-react';
+import { ArrowLeft, Plus, Terminal, FolderOpen, CheckCircle2, XCircle, Clock, Trash2, RefreshCw } from 'lucide-react';
 import { AuthUser, MetricPoint, NetworkCheck, ServerNode } from '../types';
 import { apiFetch, formatUptime } from '../api';
 import { SparkChart } from './SparkChart';
@@ -20,14 +20,15 @@ export const ServerDetailView: React.FC<ServerDetailViewProps> = ({
   onOpenFiles,
 }) => {
   const [history, setHistory] = useState<MetricPoint[]>([]);
+  const [period, setPeriod] = useState<'15m' | '1h' | '6h' | '24h'>('15m');
   const [checks, setChecks] = useState<NetworkCheck[]>([]);
-  const [checkType, setCheckType] = useState<'tcp' | 'http' | 'icmp'>('tcp');
+  const [checkType, setCheckType] = useState<'tcp' | 'http' | 'icmp' | 'service'>('tcp');
   const [checkTarget, setCheckTarget] = useState(server.ip_address);
   const [checkPort, setCheckPort] = useState('80');
 
   const loadData = async () => {
     const [m, c] = await Promise.all([
-      apiFetch<MetricPoint[]>(`/api/servers/${server.id}/metrics?limit=40`),
+      apiFetch<MetricPoint[]>(`/api/servers/${server.id}/metrics?period=${period}`),
       apiFetch<NetworkCheck[]>(`/api/servers/${server.id}/checks`),
     ]);
     setHistory(m);
@@ -38,7 +39,7 @@ export const ServerDetailView: React.FC<ServerDetailViewProps> = ({
     loadData();
     const t = setInterval(loadData, 4000);
     return () => clearInterval(t);
-  }, [server.id]);
+  }, [server.id, period]);
 
   const addCheck = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -51,6 +52,22 @@ export const ServerDetailView: React.FC<ServerDetailViewProps> = ({
       }),
     });
     loadData();
+  };
+
+  const deleteCheck = async (checkId: number) => {
+    await apiFetch(`/api/checks/${checkId}`, { method: 'DELETE' });
+    loadData();
+  };
+
+  const [runningChecks, setRunningChecks] = useState(false);
+  const runChecksNow = async () => {
+    setRunningChecks(true);
+    try {
+      await apiFetch(`/api/servers/${server.id}/checks/run`, { method: 'POST' });
+      await loadData();
+    } finally {
+      setRunningChecks(false);
+    }
   };
 
   const t = server.latest;
@@ -127,6 +144,32 @@ export const ServerDetailView: React.FC<ServerDetailViewProps> = ({
         </div>
       </div>
 
+      {/* Period selector */}
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-medium tracking-wide text-slate-400 uppercase">Графики телеметрии</span>
+        <div className="inline-flex rounded-lg border border-slate-700 bg-[#1B2336] p-0.5 text-xs">
+          {(
+            [
+              ['15m', '15 мин'],
+              ['1h', '1 час'],
+              ['6h', '6 часов'],
+              ['24h', '24 часа'],
+            ] as const
+          ).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              onClick={() => setPeriod(val)}
+              className={`cursor-pointer rounded-md px-2.5 py-1 transition ${
+                period === val ? 'bg-[#272F42] font-semibold text-emerald-400' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
       {/* 4 Live + Retrospective Charts */}
       <div className="grid gap-4 md:grid-cols-2">
         <SparkChart
@@ -162,6 +205,65 @@ export const ServerDetailView: React.FC<ServerDetailViewProps> = ({
           unit="МБ/с"
         />
       </div>
+
+      {/* Per-Core CPU & Disk Partitions */}
+      {((t?.per_core_cpu && t.per_core_cpu.length > 0) || (t?.disks && t.disks.length > 0)) && (
+        <div className="grid gap-4 md:grid-cols-2">
+          {t?.per_core_cpu && t.per_core_cpu.length > 0 && (
+            <div className="rounded-xl border border-slate-700/70 bg-[#1B2336] p-4">
+              <h3 className="mb-3 text-xs font-semibold tracking-wide text-slate-400 uppercase">
+                Поядерная загрузка CPU ({t.per_core_cpu.length})
+              </h3>
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                {t.per_core_cpu.map((val, idx) => (
+                  <div key={idx} className="rounded-lg border border-slate-700/60 bg-[#0F172A]/70 p-2">
+                    <div className="mb-1 flex justify-between font-mono text-[11px] tabular-nums">
+                      <span className="text-slate-400">Core {idx}</span>
+                      <span className="text-slate-200">{val.toFixed(1)}%</span>
+                    </div>
+                    <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className={`h-full rounded-full ${
+                          val > 90 ? 'bg-red-500' : val > 75 ? 'bg-amber-500' : 'bg-emerald-500'
+                        }`}
+                        style={{ width: `${Math.min(100, Math.max(0, val))}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {t?.disks && t.disks.length > 0 && (
+            <div className="rounded-xl border border-slate-700/70 bg-[#1B2336] p-4">
+              <h3 className="mb-3 text-xs font-semibold tracking-wide text-slate-400 uppercase">
+                Разделы дисков
+              </h3>
+              <div className="space-y-2.5">
+                {t.disks.map((d) => (
+                  <div key={d.mountpoint}>
+                    <div className="mb-1 flex justify-between font-mono text-xs tabular-nums">
+                      <span className="text-slate-300">{d.mountpoint}</span>
+                      <span className="text-slate-400">
+                        {d.used_gb.toFixed(1)} / {d.total_gb.toFixed(1)} ГБ ({d.used_percent.toFixed(1)}%)
+                      </span>
+                    </div>
+                    <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className={`h-full rounded-full ${
+                          d.used_percent > 90 ? 'bg-red-500' : d.used_percent > 75 ? 'bg-amber-500' : 'bg-sky-400'
+                        }`}
+                        style={{ width: `${Math.min(100, Math.max(0, d.used_percent))}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="grid gap-6 lg:grid-cols-2">
         {/* Top Processes */}
@@ -200,30 +302,60 @@ export const ServerDetailView: React.FC<ServerDetailViewProps> = ({
 
         {/* Network Availability Checks */}
         <div className="rounded-xl border border-slate-700/70 bg-[#1B2336] p-5">
-          <h3 className="mb-3 text-sm font-semibold text-slate-200">Проверки доступности (ICMP / TCP / HTTP)</h3>
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-slate-200">Проверки доступности (ICMP / TCP / HTTP)</h3>
+            {user.role !== 'Viewer' && (
+              <button
+                onClick={runChecksNow}
+                disabled={runningChecks}
+                className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-600 px-2.5 py-1 text-xs text-slate-200 hover:border-emerald-500/50 hover:text-emerald-400 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${runningChecks ? 'animate-spin' : ''}`} />
+                {runningChecks ? 'Проверка...' : 'Проверить сейчас'}
+              </button>
+            )}
+          </div>
           <div className="space-y-2">
             {checks.map((c) => (
               <div
                 key={c.id}
-                className="flex items-center justify-between rounded-lg border border-slate-700/60 bg-[#0F172A]/70 px-3 py-2 text-xs"
+                className="flex items-center justify-between gap-2 rounded-lg border border-slate-700/60 bg-[#0F172A]/70 px-3 py-2 text-xs"
               >
-                <div className="flex items-center gap-2.5">
-                  {c.status === 'ok' ? (
-                    <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                  ) : c.status === 'fail' ? (
-                    <XCircle className="h-4 w-4 text-red-400" />
-                  ) : (
-                    <Clock className="h-4 w-4 text-slate-400" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2.5">
+                    {c.status === 'ok' ? (
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                    ) : c.status === 'fail' ? (
+                      <XCircle className="h-4 w-4 shrink-0 text-red-400" />
+                    ) : (
+                      <Clock className="h-4 w-4 shrink-0 text-slate-400" />
+                    )}
+                    <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono uppercase text-slate-300">
+                      {c.check_type}
+                    </span>
+                    <span className="truncate font-mono text-slate-200">
+                      {c.target}
+                      {c.check_type === 'tcp' && c.port > 0 ? `:${c.port}` : ''}
+                    </span>
+                  </div>
+                  {c.error_message && (
+                    <div className="mt-1 truncate pl-6 font-mono text-[11px] text-red-400" title={c.error_message}>
+                      {c.error_message}
+                    </div>
                   )}
-                  <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono uppercase text-slate-300">
-                    {c.check_type}
-                  </span>
-                  <span className="font-mono text-slate-200">
-                    {c.target}
-                    {c.port > 0 ? `:${c.port}` : ''}
-                  </span>
                 </div>
-                <span className="font-mono tabular-nums text-slate-400">{c.latency_ms.toFixed(0)} мс</span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono tabular-nums text-slate-400">{c.latency_ms.toFixed(0)} мс</span>
+                  {user.role === 'Administrator' && (
+                    <button
+                      onClick={() => deleteCheck(c.id)}
+                      title="Удалить проверку"
+                      className="cursor-pointer rounded p-1 text-slate-500 transition hover:bg-red-500/15 hover:text-red-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>
@@ -232,18 +364,19 @@ export const ServerDetailView: React.FC<ServerDetailViewProps> = ({
             <form onSubmit={addCheck} className="mt-4 flex flex-wrap gap-2 border-t border-slate-700/60 pt-4">
               <select
                 value={checkType}
-                onChange={(e) => setCheckType(e.target.value as 'tcp' | 'http' | 'icmp')}
+                onChange={(e) => setCheckType(e.target.value as 'tcp' | 'http' | 'icmp' | 'service')}
                 className="rounded-lg border border-slate-600 bg-[#0F172A] px-2.5 py-1.5 text-xs text-slate-200"
               >
                 <option value="tcp">TCP</option>
                 <option value="http">HTTP</option>
                 <option value="icmp">ICMP</option>
+                <option value="service">Systemd служба</option>
               </select>
               <input
                 type="text"
                 value={checkTarget}
                 onChange={(e) => setCheckTarget(e.target.value)}
-                placeholder="Host или URL"
+                placeholder={checkType === 'service' ? 'Имя службы (например nginx)' : 'Host или URL'}
                 className="min-w-36 flex-1 rounded-lg border border-slate-600 bg-[#0F172A] px-2.5 py-1.5 font-mono text-xs text-slate-200"
                 required
               />

@@ -14,6 +14,13 @@ export interface ProcessInfo {
   status: string;
 }
 
+export interface DiskPartition {
+  mountpoint: string;
+  used_gb: number;
+  total_gb: number;
+  used_percent: number;
+}
+
 export interface TelemetryPayload {
   server_id?: number;
   timestamp: string;
@@ -30,6 +37,7 @@ export interface TelemetryPayload {
   disk_used_gb: number;
   disk_total_gb: number;
   disk_percent: number;
+  disks?: DiskPartition[];
   disk_read_mbps: number;
   disk_write_mbps: number;
   net_rx_mbps: number;
@@ -76,7 +84,7 @@ export interface MetricPoint {
 
 export interface NetworkCheck {
   id: number;
-  check_type: 'icmp' | 'tcp' | 'http';
+  check_type: 'icmp' | 'tcp' | 'http' | 'service';
   target: string;
   port: number;
   status: 'ok' | 'warn' | 'fail' | 'unknown';

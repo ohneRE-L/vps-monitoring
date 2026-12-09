@@ -32,6 +32,11 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
 
   const targetId = selectedServerId ?? servers[0]?.id ?? null;
+  const targetServer = servers.find((s) => s.id === targetId);
+  const isWindows = targetServer?.os_name?.toLowerCase().includes('windows') ?? false;
+  const presets = isWindows
+    ? ['whoami', 'hostname', 'tasklist | more', 'netstat -an | findstr LISTENING']
+    : ['uptime', 'df -h', 'free -m', 'ps aux --sort=-%cpu | head -n 10'];
 
   const exec = async (cmdText: string, confirmed = false) => {
     if (!targetId) return;
@@ -139,6 +144,19 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           {running ? 'Выполнение...' : 'Выполнить'}
         </button>
       </form>
+
+      <div className="flex flex-wrap gap-1.5">
+        {presets.map((p) => (
+          <button
+            key={p}
+            type="button"
+            onClick={() => setCommand(p)}
+            className="cursor-pointer rounded-md border border-slate-700 bg-[#1B2336] px-2.5 py-1 font-mono text-xs text-slate-300 transition hover:border-emerald-500/50 hover:text-emerald-400"
+          >
+            {p}
+          </button>
+        ))}
+      </div>
 
       <div className="space-y-3">
         {history.map((item, idx) => (

@@ -114,7 +114,8 @@ export function App() {
     return <LoginView onLogin={setUser} />;
   }
 
-  const logout = () => {
+  const logout = async () => {
+    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     setStoredToken(null);
     setUser(null);
   };
@@ -144,6 +145,19 @@ export function App() {
               <div className="text-sm font-semibold tracking-tight">InfraPulse</div>
               <div className="text-[11px] text-slate-400">Go + PostgreSQL</div>
             </div>
+          </div>
+          <div className="flex items-center gap-2 md:hidden">
+            <div className="text-right">
+              <div className="text-xs font-medium text-slate-200">{user.username}</div>
+              <div className="text-[10px] text-emerald-400">{user.role}</div>
+            </div>
+            <button
+              onClick={logout}
+              title="Выйти"
+              className="cursor-pointer rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-red-400"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
           </div>
         </div>
 

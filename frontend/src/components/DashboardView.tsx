@@ -3,8 +3,7 @@ import {
   Server,
   Plus,
   Trash2,
-  Cpu,
-  HardDrive,
+  Pencil,
   Activity,
   Network,
   AlertTriangle,
@@ -72,6 +71,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onRefresh,
 }) => {
   const [showAdd, setShowAdd] = useState(false);
+  const [editingServer, setEditingServer] = useState<ServerNode | null>(null);
   const [newName, setNewName] = useState('');
   const [newIP, setNewIP] = useState('');
   const [createdAgent, setCreatedAgent] = useState<{
@@ -88,6 +88,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const handleAddServer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (editingServer) {
+      await apiFetch(`/api/servers/${editingServer.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ name: newName, ip_address: newIP }),
+      });
+      setEditingServer(null);
+      setShowAdd(false);
+      setNewName('');
+      setNewIP('');
+      onRefresh();
+      return;
+    }
     const res = await apiFetch<{ agent_uid: string; agent_token: string; ip_address: string }>('/api/servers', {
       method: 'POST',
       body: JSON.stringify({ name: newName, ip_address: newIP }),
@@ -96,6 +108,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     setNewName('');
     setNewIP('');
     onRefresh();
+  };
+
+  const openEditModal = (e: React.MouseEvent, srv: ServerNode) => {
+    e.stopPropagation();
+    setCreatedAgent(null);
+    setEditingServer(srv);
+    setNewName(srv.name);
+    setNewIP(srv.ip_address);
+    setShowAdd(true);
   };
 
   const handleDelete = async (e: React.MouseEvent, id: number, name: string) => {
@@ -116,6 +137,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <button
             onClick={() => {
               setCreatedAgent(null);
+              setEditingServer(null);
+              setNewName('');
+              setNewIP('');
               setShowAdd(true);
             }}
             className="flex cursor-pointer items-center gap-2 rounded-lg bg-[#22C55E] px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
@@ -184,20 +208,29 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       {srv.name}
                     </h3>
                     <div className="font-mono text-xs text-slate-400">
-                      {srv.ip_address} · {srv.os_name}
+                      {srv.ip_address} · {srv.os_name} · v{srv.agent_ver || '1.0.0'}
                     </div>
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
                   <StatusBadge status={srv.status} />
                   {user.role === 'Administrator' && (
-                    <button
-                      onClick={(e) => handleDelete(e, srv.id, srv.name)}
-                      title="Удалить сервер"
-                      className="cursor-pointer rounded p-1 text-slate-500 transition hover:bg-red-500/15 hover:text-red-400"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                    <>
+                      <button
+                        onClick={(e) => openEditModal(e, srv)}
+                        title="Редактировать сервер"
+                        className="cursor-pointer rounded p-1 text-slate-500 transition hover:bg-slate-700/70 hover:text-slate-200"
+                      >
+                        <Pencil className="h-4 w-4" />
+                      </button>
+                      <button
+                        onClick={(e) => handleDelete(e, srv.id, srv.name)}
+                        title="Удалить сервер"
+                        className="cursor-pointer rounded p-1 text-slate-500 transition hover:bg-red-500/15 hover:text-red-400"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -233,9 +266,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <Network className="h-3.5 w-3.5" />
                   {t ? `↓${t.net_rx_mbps.toFixed(2)} ↑${t.net_tx_mbps.toFixed(2)} МБ/с` : 'Нет потока'}
                 </span>
-                <span className="flex items-center gap-1">
-                  <Activity className="h-3.5 w-3.5" />
-                  Uptime: {formatUptime(t?.uptime_sec ?? srv.uptime_sec)}
+                <span className="flex items-center gap-2">
+                  {t && <span>{t.process_count} проц.</span>}
+                  <span className="flex items-center gap-1">
+                    <Activity className="h-3.5 w-3.5" />
+                    {formatUptime(t?.uptime_sec ?? srv.uptime_sec)}
+                  </span>
                 </span>
               </div>
             </div>
@@ -248,9 +284,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
           <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-[#1B2336] p-6 shadow-2xl">
             <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-lg font-semibold text-slate-100">Регистрация нового сервера</h3>
+              <h3 className="text-lg font-semibold text-slate-100">
+                {editingServer ? 'Редактирование сервера' : 'Регистрация нового сервера'}
+              </h3>
               <button
-                onClick={() => setShowAdd(false)}
+                onClick={() => {
+                  setShowAdd(false);
+                  setEditingServer(null);
+                }}
                 className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-100"
               >
                 <X className="h-5 w-5" />
@@ -284,7 +325,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <div className="flex justify-end gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => setShowAdd(false)}
+                    onClick={() => {
+                      setShowAdd(false);
+                      setEditingServer(null);
+                    }}
                     className="cursor-pointer rounded-lg border border-slate-600 px-4 py-2 text-sm text-slate-300 hover:bg-slate-800"
                   >
                     Отмена
@@ -293,7 +337,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     type="submit"
                     className="cursor-pointer rounded-lg bg-[#22C55E] px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400"
                   >
-                    Создать и выпустить токен
+                    {editingServer ? 'Сохранить' : 'Создать и выпустить токен'}
                   </button>
                 </div>
               </form>
@@ -303,36 +347,45 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 window.location.port === '5173'
                   ? `${window.location.hostname}:8080`
                   : window.location.host;
-              const agentCmd = `server-agent -server ${wsProto}//${wsHost}/ws/agent -uid ${createdAgent.agent_uid} -token ${createdAgent.agent_token} -listen-ip ${createdAgent.ip_address}`;
+              const wsUrl = `${wsProto}//${wsHost}/ws/agent`;
+              const installCmd = `curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install-agent.sh | sudo bash -s -- -s ${wsUrl} -u ${createdAgent.agent_uid} -t ${createdAgent.agent_token} -l ${createdAgent.ip_address}`;
+              const agentCmd = `server-agent -server ${wsUrl} -uid ${createdAgent.agent_uid} -token ${createdAgent.agent_token} -listen-ip ${createdAgent.ip_address}`;
               return (
                 <div className="space-y-4">
                   <p className="text-sm text-emerald-300">
-                    Узел зарегистрирован. Запустите резидентный агент на целевом сервере ({createdAgent.ip_address}) со
-                    следующей командой:
+                    Узел зарегистрирован ({createdAgent.ip_address}). Установите агент как systemd-службу одной командой:
                   </p>
-                  <div className="break-all rounded-lg border border-slate-700 bg-[#0F172A] p-3 font-mono text-xs text-slate-200">
-                    {agentCmd}
+                  <div className="break-all rounded-lg border border-emerald-500/30 bg-[#0F172A] p-3 font-mono text-xs text-slate-200">
+                    {installCmd}
                   </div>
-                  <p className="text-xs text-slate-400">
-                    Примечание: в <code className="text-slate-300">-server</code> указан адрес центрального сервера,
-                    куда агент будет подключаться по Push-модели. Если панель открыта через{' '}
-                    <code className="text-slate-300">localhost</code>, замените его на внешний IP центрального сервера.
-                  </p>
-                  <div className="flex justify-end gap-2">
+                  <div className="flex justify-end">
                     <button
                       onClick={() => {
-                        navigator.clipboard.writeText(agentCmd);
+                        navigator.clipboard.writeText(installCmd);
                         setCopied(true);
                         setTimeout(() => setCopied(false), 2000);
                       }}
-                      className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-600 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800"
+                      className="flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#22C55E] px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
                     >
-                      {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                      {copied ? 'Скопировано' : 'Копировать команду'}
+                      {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copied ? 'Скопировано' : 'Копировать установщик'}
                     </button>
+                  </div>
+                  <div>
+                    <div className="mb-1 text-xs text-slate-400">Или ручной запуск бинарника:</div>
+                    <div className="break-all rounded-lg border border-slate-700 bg-[#0F172A] p-2.5 font-mono text-[11px] text-slate-300">
+                      {agentCmd}
+                    </div>
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    Примечание: в <code className="text-slate-300">-s</code> указан адрес центрального сервера. Если
+                    панель открыта через <code className="text-slate-300">localhost</code>, замените его на внешний IP
+                    или домен центрального сервера.
+                  </p>
+                  <div className="flex justify-end">
                     <button
                       onClick={() => setShowAdd(false)}
-                      className="cursor-pointer rounded-lg bg-[#22C55E] px-4 py-2 text-sm font-semibold text-slate-950"
+                      className="cursor-pointer rounded-lg border border-slate-600 px-4 py-2 text-sm text-slate-200 hover:bg-slate-800"
                     >
                       Готово
                     </button>

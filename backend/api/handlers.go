@@ -25,15 +25,17 @@ type Server struct {
 	hub       *ws.AgentHub
 	clients   *ws.ClientHub
 	gateway   *workers.GatewayConfig
+	monitor   *workers.MonitorWorker
 	jwtSecret string
 }
 
-func NewServer(pool *pgxpool.Pool, hub *ws.AgentHub, clients *ws.ClientHub, gateway *workers.GatewayConfig, jwtSecret string) *Server {
+func NewServer(pool *pgxpool.Pool, hub *ws.AgentHub, clients *ws.ClientHub, gateway *workers.GatewayConfig, monitor *workers.MonitorWorker, jwtSecret string) *Server {
 	return &Server{
 		pool:      pool,
 		hub:       hub,
 		clients:   clients,
 		gateway:   gateway,
+		monitor:   monitor,
 		jwtSecret: jwtSecret,
 	}
 }
@@ -114,6 +116,12 @@ func (s *Server) HandleMe(w http.ResponseWriter, r *http.Request) {
 		"username": u.Username,
 		"role":     u.Role,
 	})
+}
+
+func (s *Server) HandleLogout(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	s.audit(r.Context(), &u.UserID, u.Username, "auth_logout", nil, "", "выход из системы", "success", auth.ClientIP(r))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // --- Servers ---
@@ -212,6 +220,43 @@ func (s *Server) HandleCreateServer(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) HandleUpdateServer(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid server id")
+		return
+	}
+	var req struct {
+		Name      string `json:"name"`
+		IPAddress string `json:"ip_address"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.IPAddress) == "" {
+		writeErr(w, http.StatusBadRequest, "name and ip_address are required")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	ipAddr := strings.TrimSpace(req.IPAddress)
+	tag, err := s.pool.Exec(r.Context(), `
+		UPDATE servers SET name = $2, ip_address = $3, updated_at = NOW() WHERE id = $1
+	`, id, name, ipAddr)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		writeErr(w, http.StatusNotFound, "server not found")
+		return
+	}
+	s.audit(r.Context(), &u.UserID, u.Username, "server_update", &id, name,
+		fmt.Sprintf("IP: %s", ipAddr), "success", auth.ClientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":         id,
+		"name":       name,
+		"ip_address": ipAddr,
+	})
+}
+
 func (s *Server) HandleDeleteServer(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	id, err := strconv.Atoi(r.PathValue("id"))
@@ -241,12 +286,36 @@ func (s *Server) HandleServerMetrics(w http.ResponseWriter, r *http.Request) {
 		limit = l
 	}
 
+	intervalSQL := ""
+	switch r.URL.Query().Get("period") {
+	case "15m":
+		intervalSQL = " AND recorded_at >= NOW() - INTERVAL '15 minutes'"
+		if r.URL.Query().Get("limit") == "" {
+			limit = 300
+		}
+	case "1h":
+		intervalSQL = " AND recorded_at >= NOW() - INTERVAL '1 hour'"
+		if r.URL.Query().Get("limit") == "" {
+			limit = 400
+		}
+	case "6h":
+		intervalSQL = " AND recorded_at >= NOW() - INTERVAL '6 hours'"
+		if r.URL.Query().Get("limit") == "" {
+			limit = 500
+		}
+	case "24h":
+		intervalSQL = " AND recorded_at >= NOW() - INTERVAL '24 hours'"
+		if r.URL.Query().Get("limit") == "" {
+			limit = 500
+		}
+	}
+
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT cpu_percent, load_avg_1, mem_used_mb, mem_total_mb, mem_percent,
 		       swap_used_mb, swap_total_mb, disk_used_gb, disk_total_gb, disk_percent,
 		       disk_read_mbps, disk_write_mbps, net_rx_mbps, net_tx_mbps, process_count, uptime_sec, recorded_at
 		FROM metrics
-		WHERE server_id = $1
+		WHERE server_id = $1`+intervalSQL+`
 		ORDER BY recorded_at DESC
 		LIMIT $2
 	`, id, limit)
@@ -365,6 +434,30 @@ func (s *Server) HandleCreateCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"id": cid})
 }
 
+func (s *Server) HandleDeleteCheck(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid check id")
+		return
+	}
+	_, err = s.pool.Exec(r.Context(), `DELETE FROM checks WHERE id = $1`, id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) HandleRunChecks(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid server id")
+		return
+	}
+	s.monitor.RunChecks(r.Context(), id)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 // --- Remote Command Execution ---
 
 var dangerousPatterns = []string{"rm ", "mkfs", "dd ", "shutdown", "reboot", "poweroff", "kill -9", "chmod 777 /", ":(){"}
@@ -381,6 +474,9 @@ func isDangerousCommand(cmd string) bool {
 }
 
 func isOperatorSafeCommand(cmd string) bool {
+	if strings.ContainsAny(cmd, ";&|`><\n\r") || strings.Contains(cmd, "$(") {
+		return false
+	}
 	trimmed := strings.TrimSpace(strings.ToLower(cmd))
 	for _, pref := range operatorAllowedPrefixes {
 		if strings.HasPrefix(trimmed, pref) {
@@ -662,6 +758,15 @@ func (s *Server) HandleAckAlert(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) HandleAckAllAlerts(w http.ResponseWriter, r *http.Request) {
+	_, err := s.pool.Exec(r.Context(), `UPDATE alerts SET status = 'acknowledged', resolved_at = NOW() WHERE status = 'active'`)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (s *Server) HandleGetGateway(w http.ResponseWriter, r *http.Request) {
 	tgTok, tgChat, smtpHost, email := s.gateway.Get()
 	writeJSON(w, http.StatusOK, map[string]string{
@@ -754,6 +859,64 @@ func (s *Server) HandleCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r.Context(), &u.UserID, u.Username, "user_create", nil, req.Username, "role="+req.Role, "success", auth.ClientIP(r))
 	writeJSON(w, http.StatusCreated, map[string]any{"id": newID})
+}
+
+func (s *Server) HandleUpdateUser(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	var req struct {
+		Role     string `json:"role"`
+		IsActive *bool  `json:"is_active"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid payload")
+		return
+	}
+
+	var targetName, currentRole string
+	var currentActive bool
+	err = s.pool.QueryRow(r.Context(), `
+		SELECT u.username, r.name, u.is_active
+		FROM users u JOIN roles r ON r.id = u.role_id
+		WHERE u.id = $1
+	`, id).Scan(&targetName, &currentRole, &currentActive)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+
+	newRole := currentRole
+	if req.Role != "" {
+		newRole = req.Role
+	}
+	newActive := currentActive
+	if req.IsActive != nil {
+		newActive = *req.IsActive
+	}
+
+	tag, err := s.pool.Exec(r.Context(), `
+		UPDATE users
+		SET role_id = (SELECT id FROM roles WHERE name = $2),
+		    is_active = $3
+		WHERE id = $1 AND EXISTS (SELECT 1 FROM roles WHERE name = $2)
+	`, id, newRole, newActive)
+	if err != nil || tag.RowsAffected() == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid role or update failed")
+		return
+	}
+
+	s.audit(r.Context(), &u.UserID, u.Username, "user_role_update", nil, targetName,
+		fmt.Sprintf("role=%s active=%v", newRole, newActive), "success", auth.ClientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":        id,
+		"username":  targetName,
+		"role":      newRole,
+		"is_active": newActive,
+	})
 }
 
 func (s *Server) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {

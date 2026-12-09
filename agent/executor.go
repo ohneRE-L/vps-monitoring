@@ -43,7 +43,7 @@ func ExecCommand(req shared.ExecCommandRequest) shared.ExecCommandResult {
 
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, "cmd", "/C", req.Command)
+		cmd = exec.CommandContext(ctx, "cmd", "/C", "chcp 65001 >nul && "+req.Command)
 	} else {
 		cmd = exec.CommandContext(ctx, "sh", "-c", req.Command)
 	}

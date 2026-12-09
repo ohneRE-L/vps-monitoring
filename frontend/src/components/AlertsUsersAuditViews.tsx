@@ -35,6 +35,11 @@ export const AlertsView: React.FC<{ user: AuthUser; alerts: AlertItem[]; onRefre
     onRefresh();
   };
 
+  const ackAll = async () => {
+    await apiFetch('/api/alerts/ack-all', { method: 'POST' });
+    onRefresh();
+  };
+
   const saveGateway = async (e: React.FormEvent) => {
     e.preventDefault();
     await apiFetch('/api/settings/gateway', {
@@ -52,9 +57,20 @@ export const AlertsView: React.FC<{ user: AuthUser; alerts: AlertItem[]; onRefre
 
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-xl font-semibold text-slate-100">Оповещения и шлюз уведомлений</h2>
-        <p className="text-sm text-slate-400">Автоматический контроль порогов (CPU/RAM/Диск &gt; 90%, сбои проверок)</p>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-xl font-semibold text-slate-100">Оповещения и шлюз уведомлений</h2>
+          <p className="text-sm text-slate-400">Автоматический контроль порогов (CPU/RAM/Диск &gt; 90%, сбои проверок)</p>
+        </div>
+        {alerts.some((a) => a.status === 'active') && user.role !== 'Viewer' && (
+          <button
+            onClick={ackAll}
+            className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-600 bg-[#1B2336] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-emerald-500/50 hover:text-emerald-400"
+          >
+            <Check className="h-3.5 w-3.5 text-emerald-400" />
+            Квитировать все
+          </button>
+        )}
       </div>
 
       {user.role === 'Administrator' && (
@@ -187,6 +203,14 @@ export const UsersRBACView: React.FC = () => {
     load();
   };
 
+  const updateUser = async (id: number, patch: { role?: UserRole; is_active?: boolean }) => {
+    await apiFetch(`/api/users/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+    load();
+  };
+
   return (
     <div className="space-y-6">
       <div>
@@ -292,6 +316,7 @@ export const UsersRBACView: React.FC = () => {
             <tr className="border-b border-slate-700 bg-[#272F42]/50 text-slate-400">
               <th className="px-4 py-2.5">Пользователь</th>
               <th className="px-4 py-2.5">Роль</th>
+              <th className="px-4 py-2.5">Статус</th>
               <th className="px-4 py-2.5">Последний вход</th>
             </tr>
           </thead>
@@ -300,10 +325,29 @@ export const UsersRBACView: React.FC = () => {
               <tr key={u.id}>
                 <td className="px-4 py-2.5 font-medium text-slate-200">{u.username}</td>
                 <td className="px-4 py-2.5">
-                  <span className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-slate-200">
-                    <Shield className="h-3 w-3 text-emerald-400" />
-                    {u.role}
-                  </span>
+                  <div className="inline-flex items-center gap-1.5">
+                    <Shield className="h-3.5 w-3.5 text-emerald-400" />
+                    <select
+                      value={u.role}
+                      onChange={(e) => updateUser(u.id, { role: e.target.value as UserRole })}
+                      className="rounded border border-slate-700 bg-[#0F172A] px-2 py-1 text-xs text-slate-200"
+                    >
+                      <option value="Administrator">Administrator</option>
+                      <option value="Operator">Operator</option>
+                      <option value="Viewer">Viewer</option>
+                    </select>
+                  </div>
+                </td>
+                <td className="px-4 py-2.5">
+                  <button
+                    type="button"
+                    onClick={() => updateUser(u.id, { is_active: !u.is_active })}
+                    className={`cursor-pointer rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                      u.is_active ? 'bg-emerald-500/15 text-emerald-400' : 'bg-red-500/15 text-red-400'
+                    }`}
+                  >
+                    {u.is_active ? 'Активен' : 'Отключён'}
+                  </button>
                 </td>
                 <td className="px-4 py-2.5 font-mono text-slate-400">
                   {u.last_login_at ? new Date(u.last_login_at).toLocaleString('ru-RU') : '—'}

@@ -21,15 +21,20 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
+type clientConn struct {
+	conn    *websocket.Conn
+	writeMu sync.Mutex
+}
+
 // ClientHub manages connected SPA WebSocket browsers.
 type ClientHub struct {
 	mu      sync.RWMutex
-	clients map[*websocket.Conn]bool
+	clients map[*websocket.Conn]*clientConn
 }
 
 func NewClientHub() *ClientHub {
 	return &ClientHub{
-		clients: make(map[*websocket.Conn]bool),
+		clients: make(map[*websocket.Conn]*clientConn),
 	}
 }
 
@@ -44,8 +49,9 @@ func (h *ClientHub) HandleWS(jwtSecret string) http.HandlerFunc {
 		if err != nil {
 			return
 		}
+		cc := &clientConn{conn: conn}
 		h.mu.Lock()
-		h.clients[conn] = true
+		h.clients[conn] = cc
 		h.mu.Unlock()
 
 		defer func() {
@@ -69,19 +75,22 @@ func (h *ClientHub) Broadcast(env shared.Envelope) {
 		return
 	}
 	h.mu.RLock()
-	conns := make([]*websocket.Conn, 0, len(h.clients))
-	for c := range h.clients {
-		conns = append(conns, c)
+	conns := make([]*clientConn, 0, len(h.clients))
+	for _, cc := range h.clients {
+		conns = append(conns, cc)
 	}
 	h.mu.RUnlock()
 
-	for _, c := range conns {
-		_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if err := c.WriteMessage(websocket.TextMessage, data); err != nil {
+	for _, cc := range conns {
+		cc.writeMu.Lock()
+		_ = cc.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		err := cc.conn.WriteMessage(websocket.TextMessage, data)
+		cc.writeMu.Unlock()
+		if err != nil {
 			h.mu.Lock()
-			delete(h.clients, c)
+			delete(h.clients, cc.conn)
 			h.mu.Unlock()
-			c.Close()
+			cc.conn.Close()
 		}
 	}
 }
@@ -224,12 +233,24 @@ func (h *AgentHub) HandleWS() http.HandlerFunc {
 		h.agents[serverID] = ac
 		h.mu.Unlock()
 
+		var prevLastSeen *time.Time
+		_ = h.pool.QueryRow(context.Background(), `SELECT last_seen_at FROM agents WHERE server_id = $1`, serverID).Scan(&prevLastSeen)
+
 		_, _ = h.pool.Exec(context.Background(), `
 			UPDATE agents SET is_connected = TRUE, last_seen_at = NOW() WHERE server_id = $1
 		`, serverID)
 		_, _ = h.pool.Exec(context.Background(), `
 			UPDATE servers SET status = 'online', updated_at = NOW() WHERE id = $1
 		`, serverID)
+
+		if prevLastSeen != nil && h.onAlert != nil {
+			_, _ = h.pool.Exec(context.Background(), `
+				UPDATE alerts SET status = 'resolved', resolved_at = NOW()
+				WHERE server_id = $1 AND rule_name = 'agent_offline' AND status = 'active'
+			`, serverID)
+			h.onAlert(context.Background(), serverID, serverName, "agent_online", "info", 1, 1,
+				fmt.Sprintf("%s: сервер восстановил работоспособность", serverName))
+		}
 
 		h.clients.Broadcast(shared.Envelope{
 			Type:    shared.MsgServerStatus,
@@ -239,12 +260,18 @@ func (h *AgentHub) HandleWS() http.HandlerFunc {
 		log.Printf("[ws] agent connected: uid=%s server=%s (id=%d)", uid, serverName, serverID)
 
 		defer func() {
+			wasActive := false
 			h.mu.Lock()
 			if cur, ok := h.agents[serverID]; ok && cur == ac {
 				delete(h.agents, serverID)
+				wasActive = true
 			}
 			h.mu.Unlock()
 			conn.Close()
+
+			if !wasActive {
+				return
+			}
 
 			_, _ = h.pool.Exec(context.Background(), `
 				UPDATE agents SET is_connected = FALSE WHERE server_id = $1
@@ -252,6 +279,11 @@ func (h *AgentHub) HandleWS() http.HandlerFunc {
 			_, _ = h.pool.Exec(context.Background(), `
 				UPDATE servers SET status = 'offline', updated_at = NOW() WHERE id = $1
 			`, serverID)
+
+			if h.onAlert != nil {
+				h.onAlert(context.Background(), serverID, serverName, "agent_offline", "critical", 0, 1,
+					fmt.Sprintf("%s: отключился агент (потеря связи с узлом)", serverName))
+			}
 
 			h.clients.Broadcast(shared.Envelope{
 				Type:    shared.MsgServerStatus,
