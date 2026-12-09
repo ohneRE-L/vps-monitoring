@@ -12,3 +12,6 @@ frontend/dist/
 # Environment & local DB
 .env
 *.log
+
+# Local project docs
+Текстовое описание проекта.md
