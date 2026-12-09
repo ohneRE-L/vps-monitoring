@@ -1,0 +1,14 @@
+# Binaries
+bin/
+dist/
+*.exe
+server-agent
+server-agent-linux
+
+# Frontend dependencies & build
+frontend/node_modules/
+frontend/dist/
+
+# Environment & local DB
+.env
+*.log

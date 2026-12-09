@@ -1,0 +1,19 @@
+[Unit]
+Description=Server Infrastructure Monitoring Resident Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/server-agent
+EnvironmentFile=-/etc/server-agent/agent.env
+Environment=GOMAXPROCS=1
+Environment=GOMEMLIMIT=45MiB
+CPUQuota=20%
+MemoryMax=64M
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
