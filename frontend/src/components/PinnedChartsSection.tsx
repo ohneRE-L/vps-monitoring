@@ -1,10 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { LineChart, Plus, X } from 'lucide-react';
 import { apiFetch } from '../api';
-import { MetricPoint, ServerNode } from '../types';
-import { SparkChart } from './SparkChart';
-
-export type MetricKey = 'cpu' | 'ram' | 'disk' | 'net' | 'disk_io' | 'load';
+import { MetricPoint, ServerNode, statusLabels } from '../types';
+import { METRICS, type MetricKey } from './SparkChart';
+import { ChartBoard } from './ChartBoard';
+import { Dialog } from './Dialog';
 
 export interface PinnedChart {
   id: string;
@@ -13,66 +13,24 @@ export interface PinnedChart {
 }
 
 const STORAGE_KEY = 'infrapulse_pinned_charts';
+const metrics = Object.keys(METRICS) as MetricKey[];
+type PickerMetric = MetricKey | 'traffic';
 
-const METRIC_META: Record<
-  MetricKey,
-  {
-    label: string;
-    unit: string;
-    maxVal: number;
-    color: string;
-    extract: (p: Pick<MetricPoint, 'cpu_percent' | 'mem_percent' | 'disk_percent' | 'net_rx_mbps' | 'net_tx_mbps' | 'disk_read_mbps' | 'disk_write_mbps' | 'load_avg_1'>) => number;
-  }
-> = {
-  cpu: {
-    label: 'Загрузка CPU',
-    unit: '%',
-    maxVal: 100,
-    color: '#22C55E',
-    extract: (p) => p.cpu_percent,
-  },
-  ram: {
-    label: 'Использование RAM',
-    unit: '%',
-    maxVal: 100,
-    color: '#38BDF8',
-    extract: (p) => p.mem_percent,
-  },
-  disk: {
-    label: 'Занятость диска',
-    unit: '%',
-    maxVal: 100,
-    color: '#F59E0B',
-    extract: (p) => p.disk_percent,
-  },
-  net: {
-    label: 'Сетевой трафик (RX+TX)',
-    unit: 'МБ/с',
-    maxVal: 10,
-    color: '#A78BFA',
-    extract: (p) => p.net_rx_mbps + p.net_tx_mbps,
-  },
-  disk_io: {
-    label: 'Дисковый I/O',
-    unit: 'МБ/с',
-    maxVal: 20,
-    color: '#FB923C',
-    extract: (p) => p.disk_read_mbps + p.disk_write_mbps,
-  },
-  load: {
-    label: 'Load Average (1m)',
-    unit: '',
-    maxVal: 4,
-    color: '#34D399',
-    extract: (p) => p.load_avg_1,
-  },
-};
-
-export const PinnedChartsSection: React.FC<{ servers: ServerNode[] }> = ({ servers }) => {
+export function PinnedChartsSection({ servers, paused, loaded, userId, pinnedTraffic = [], onPinTraffic }: {
+  servers: ServerNode[];
+  paused: boolean;
+  loaded: boolean;
+  userId: number;
+  pinnedTraffic?: number[];
+  onPinTraffic?: (serverId: number) => void;
+}) {
+  const storageKey = STORAGE_KEY + '_' + userId;
+  const [failed, setFailed] = useState(false);
   const [pinned, setPinned] = useState<PinnedChart[]>(() => {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      return raw ? JSON.parse(raw) : [];
+      const raw = localStorage.getItem(storageKey) ?? localStorage.getItem(STORAGE_KEY);
+      const data = raw && JSON.parse(raw);
+      return Array.isArray(data) ? data.filter(item => item && Object.hasOwn(METRICS, item.metric)) : [];
     } catch {
       return [];
     }
@@ -80,14 +38,23 @@ export const PinnedChartsSection: React.FC<{ servers: ServerNode[] }> = ({ serve
   const [histories, setHistories] = useState<Record<number, MetricPoint[]>>({});
   const [showPicker, setShowPicker] = useState(false);
   const [pickServerId, setPickServerId] = useState<number>(servers[0]?.id ?? 0);
-  const [pickMetric, setPickMetric] = useState<MetricKey>('cpu');
+  const [pickMetric, setPickMetric] = useState<PickerMetric>('cpu');
+  const addedId = useRef<string | null>(null);
+  const [saveFailed, setSaveFailed] = useState(false);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(pinned));
-  }, [pinned]);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(pinned));
+      setSaveFailed(false);
+    } catch { setSaveFailed(true); }
+    if (addedId.current) {
+      document.getElementById('chart-' + addedId.current)?.scrollIntoView({ block: 'nearest' });
+      addedId.current = null;
+    }
+  }, [pinned, storageKey]);
 
   useEffect(() => {
-    if (!pickServerId && servers.length > 0) {
+    if (servers.length && !servers.some(s => s.id === pickServerId)) {
       setPickServerId(servers[0].id);
     }
   }, [servers, pickServerId]);
@@ -99,100 +66,84 @@ export const PinnedChartsSection: React.FC<{ servers: ServerNode[] }> = ({ serve
   useEffect(() => {
     if (uniqueServerIds.length === 0) return;
 
+    const controller = new AbortController();
+    let timer: number;
     const loadAll = async () => {
-      const entries = await Promise.all(
-        uniqueServerIds.map(async (id) => {
-          const pts = await apiFetch<MetricPoint[]>(`/api/servers/${id}/metrics?limit=40`).catch(() => []);
-          return [id, pts] as const;
-        })
-      );
-      setHistories(Object.fromEntries(entries));
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+      const results = await Promise.allSettled(uniqueServerIds.map(async id => {
+        const rows = await apiFetch<MetricPoint[]>('/api/servers/' + id + '/metrics?limit=40', { signal });
+        return [id, rows] as const;
+      }));
+      if (controller.signal.aborted) return;
+      setFailed(results.some(item => item.status === 'rejected'));
+      setHistories(prev => ({ ...prev, ...Object.fromEntries(results.flatMap(r => r.status === 'fulfilled' ? [r.value] : [])) }));
+      if (!paused) timer = window.setTimeout(loadAll, 4000);
     };
+    void loadAll();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [uniqueServerIds.join(','), paused]);
 
-    loadAll();
-    const timer = setInterval(loadAll, 4000);
-    return () => clearInterval(timer);
-  }, [uniqueServerIds.join(',')]);
+  const isPinned = (serverId: number, metric: MetricKey) =>
+    pinned.some(item => item.serverId === serverId && item.metric === metric);
+
+  const selectServer = (serverId: number) => {
+    setPickServerId(serverId);
+    setPickMetric(metrics.find(metric => !isPinned(serverId, metric)) ?? 'cpu');
+  };
 
   const addChart = (e: React.FormEvent) => {
     e.preventDefault();
     if (!pickServerId) return;
-    setPinned((prev) => [
-      ...prev,
-      { id: `${pickServerId}-${pickMetric}-${Date.now()}`, serverId: pickServerId, metric: pickMetric },
-    ]);
+    if (pickMetric === 'traffic') {
+      onPinTraffic?.(pickServerId);
+      setShowPicker(false);
+      return;
+    }
+    const id = `${pickServerId}-${pickMetric}-${Date.now()}`;
+    addedId.current = id;
+    setPinned(prev => [...prev, { id, serverId: pickServerId, metric: pickMetric }]);
     setShowPicker(false);
   };
+  const alreadyPinned = pickMetric === 'traffic'
+    ? pinnedTraffic.includes(pickServerId)
+    : isPinned(pickServerId, pickMetric);
 
   const removeChart = (id: string) => {
     setPinned((prev) => prev.filter((item) => item.id !== id));
   };
 
+  if (!loaded || !servers.length) return null;
+  const charts = pinned.flatMap(item => {
+    const srv = servers.find(s => s.id === item.serverId);
+    if (!srv) return [];
+    const live = srv.status !== 'offline' && srv.latest;
+    return [{
+      id: item.id, metric: item.metric, serverName: srv.name,
+      subtitle: srv.ip_address + ' · ' + statusLabels[srv.status] + (srv.status === 'offline' ? ' · Архив' : ''),
+      history: histories[srv.id] ?? [], current: live ? METRICS[item.metric].value(live) : undefined,
+      onRemove: () => removeChart(item.id),
+    }];
+  });
   return (
-    <section className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <LineChart className="h-4 w-4 text-emerald-400" />
-          <h3 className="text-sm font-semibold text-slate-200">Выборочные графики показателей</h3>
-        </div>
-        <button
-          type="button"
-          onClick={() => setShowPicker(true)}
-          disabled={servers.length === 0}
-          className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-600 bg-[#1B2336] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-emerald-500/50 hover:text-emerald-400 disabled:opacity-50"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          Добавить график
+    <>
+      {saveFailed && <p role="alert" className="data-error">Браузер не сохранил закреплённые графики.</p>}
+      {failed && uniqueServerIds.length > 0 && <div role="alert" className="data-error">Не все графики обновились. Показаны последние доступные данные.</div>}
+      <ChartBoard storageKey={storageKey + '_layout'} charts={charts}
+        title={<><LineChart /> Закреплённые графики ({charts.length})</>}>
+        <button className="soft-btn" onClick={() => { selectServer(pickServerId || servers[0].id); setShowPicker(true); }}>
+          <Plus />Закрепить график
         </button>
-      </div>
-
-      {pinned.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-slate-700/80 bg-[#1B2336]/40 px-4 py-5 text-center text-xs text-slate-400">
-          Закрепите любые графики (CPU, RAM, Диск, Сеть) с разных серверов для сравнения на одном экране.
-        </div>
-      ) : (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {pinned.map((item) => {
-            const srv = servers.find((s) => s.id === item.serverId);
-            if (!srv) return null;
-            const meta = METRIC_META[item.metric];
-            const pts = histories[srv.id] ?? [];
-            const series = pts.map((p) => meta.extract(p));
-            if (srv.latest) {
-              series.push(meta.extract(srv.latest));
-            }
-            const currentVal = srv.latest
-              ? meta.extract(srv.latest)
-              : series.length > 0
-              ? series[series.length - 1]
-              : null;
-
-            return (
-              <SparkChart
-                key={item.id}
-                title={`${srv.name} · ${meta.label}`}
-                subtitle={`${srv.ip_address} (${srv.status})`}
-                valueLabel={currentVal !== null ? `${currentVal.toFixed(1)}${meta.unit ? ' ' + meta.unit : ''}` : '—'}
-                data={series}
-                maxVal={meta.maxVal}
-                color={meta.color}
-                unit={meta.unit}
-                onRemove={() => removeChart(item.id)}
-              />
-            );
-          })}
-        </div>
-      )}
-
+      </ChartBoard>
       {showPicker && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#1B2336] p-6 shadow-2xl">
+        <Dialog label="Закрепить график" onClose={() => setShowPicker(false)}>
+          <div className="card-modal w-full max-w-md rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-6">
             <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-100">Добавить график на главный экран</h3>
+              <h3 className="text-base font-semibold text-[var(--text-primary)]">Закрепить график</h3>
               <button
                 type="button"
                 onClick={() => setShowPicker(false)}
-                className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-100"
+                aria-label="Закрыть окно"
+                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -200,11 +151,11 @@ export const PinnedChartsSection: React.FC<{ servers: ServerNode[] }> = ({ serve
 
             <form onSubmit={addChart} className="space-y-4">
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">Сервер</label>
-                <select
+                <label htmlFor="pin-server" className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">Сервер</label>
+                <select id="pin-server"
                   value={pickServerId}
-                  onChange={(e) => setPickServerId(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-600 bg-[#0F172A] px-3 py-2 text-sm text-slate-100"
+                  onChange={(e) => selectServer(Number(e.target.value))}
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-inset)] px-3 py-2 text-sm text-[var(--text-primary)]"
                 >
                   {servers.map((s) => (
                     <option key={s.id} value={s.id}>
@@ -215,17 +166,24 @@ export const PinnedChartsSection: React.FC<{ servers: ServerNode[] }> = ({ serve
               </div>
 
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">Показатель (метрика)</label>
-                <select
+                <label htmlFor="pin-metric" className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+                  Показатель (метрика)
+                </label>
+                <select id="pin-metric"
                   value={pickMetric}
-                  onChange={(e) => setPickMetric(e.target.value as MetricKey)}
-                  className="w-full rounded-lg border border-slate-600 bg-[#0F172A] px-3 py-2 text-sm text-slate-100"
+                  onChange={(e) => setPickMetric(e.target.value as PickerMetric)}
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-inset)] px-3 py-2 text-sm text-[var(--text-primary)]"
                 >
-                  {(Object.keys(METRIC_META) as MetricKey[]).map((k) => (
+                  {metrics.map((k) => (
                     <option key={k} value={k}>
-                      {METRIC_META[k].label}
+                      {METRICS[k].label}{isPinned(pickServerId, k) && ' · уже закреплено'}
                     </option>
                   ))}
+                  {onPinTraffic && (
+                    <option value="traffic">
+                      Исходящий трафик по IP{pinnedTraffic.includes(pickServerId) && ' · уже закреплено'}
+                    </option>
+                  )}
                 </select>
               </div>
 
@@ -233,21 +191,24 @@ export const PinnedChartsSection: React.FC<{ servers: ServerNode[] }> = ({ serve
                 <button
                   type="button"
                   onClick={() => setShowPicker(false)}
-                  className="cursor-pointer rounded-lg border border-slate-600 px-4 py-2 text-xs text-slate-300 hover:bg-slate-800"
+                  className="cursor-pointer rounded-lg border border-[var(--border-strong)] px-4 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]"
                 >
                   Отмена
                 </button>
                 <button
                   type="submit"
-                  className="cursor-pointer rounded-lg bg-[#22C55E] px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+                  disabled={pickMetric === 'traffic' && alreadyPinned}
+                  className="cursor-pointer rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
                 >
-                  Добавить на экран
+                  {pickMetric === 'traffic'
+                    ? alreadyPinned ? 'Уже закреплено' : 'Закрепить'
+                    : alreadyPinned ? 'Добавить ещё' : 'Закрепить'}
                 </button>
               </div>
             </form>
           </div>
-        </div>
+        </Dialog>
       )}
-    </section>
+    </>
   );
 };

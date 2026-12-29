@@ -9,17 +9,20 @@ const (
 	// Agent -> Server
 	MsgAgentHello     MessageType = "agent_hello"
 	MsgTelemetry      MessageType = "telemetry"
+	MsgTrafficResult  MessageType = "traffic_result"
 	MsgCommandResult  MessageType = "command_result"
 	MsgFileResult     MessageType = "file_result"
 	MsgP2PListenReady MessageType = "p2p_listen_ready"
 	MsgP2PStatus      MessageType = "p2p_status"
 
 	// Server -> Agent
-	MsgServerAck     MessageType = "server_ack"
-	MsgExecCommand   MessageType = "exec_command"
-	MsgFileOp        MessageType = "file_op"
-	MsgP2PListen     MessageType = "p2p_listen"
-	MsgP2PSend       MessageType = "p2p_send"
+	MsgServerAck   MessageType = "server_ack"
+	MsgGetTraffic  MessageType = "get_traffic"
+	MsgExecCommand MessageType = "exec_command"
+	MsgFileOp      MessageType = "file_op"
+	MsgP2PListen   MessageType = "p2p_listen"
+	MsgP2PSend     MessageType = "p2p_send"
+	MsgP2PCancel   MessageType = "p2p_cancel"
 
 	// Server -> Web Client
 	MsgLiveTelemetry MessageType = "live_telemetry"
@@ -32,6 +35,38 @@ type Envelope struct {
 	Type      MessageType `json:"type"`
 	RequestID string      `json:"request_id,omitempty"`
 	Payload   any         `json:"payload"`
+}
+
+// Traffic is requested separately so addresses never enter general telemetry.
+func TrafficWindow(period string) time.Duration {
+	switch period {
+	case "1m":
+		return time.Minute
+	case "5m":
+		return 5 * time.Minute
+	case "15m":
+		return 15 * time.Minute
+	}
+	return 0
+}
+
+type TrafficDestination struct {
+	IP    string `json:"ip"`
+	TCP   uint64 `json:"tcp"`
+	UDP   uint64 `json:"udp"`
+	Other uint64 `json:"other"`
+}
+
+func (d TrafficDestination) Bytes() uint64 { return d.TCP + d.UDP + d.Other }
+
+type TrafficSnapshot struct {
+	Status         string               `json:"status"`
+	Platform       string               `json:"platform,omitempty"`
+	Seconds        int                  `json:"seconds"`
+	TotalBytes     uint64               `json:"total_bytes"`
+	RemainingBytes uint64               `json:"remaining_bytes"`
+	Dropped        uint64               `json:"dropped"`
+	Destinations   []TrafficDestination `json:"destinations"`
 }
 
 // AgentHello is sent upon agent WebSocket handshake.
@@ -49,6 +84,7 @@ type AgentHello struct {
 
 // DiskPartition represents usage statistics for a mounted disk partition.
 type DiskPartition struct {
+	FreeBytes   uint64  `json:"free_bytes"`
 	Mountpoint  string  `json:"mountpoint"`
 	UsedGB      float64 `json:"used_gb"`
 	TotalGB     float64 `json:"total_gb"`
@@ -66,35 +102,42 @@ type ProcessInfo struct {
 
 // TelemetryPayload contains all hardware & OS metrics per Table 1.3.
 type TelemetryPayload struct {
-	ServerID      int           `json:"server_id,omitempty"`
-	Timestamp     time.Time     `json:"timestamp"`
-	CPUPercent    float64       `json:"cpu_percent"`
-	PerCoreCPU    []float64     `json:"per_core_cpu,omitempty"`
-	LoadAvg1      float64       `json:"load_avg_1"`
-	LoadAvg5      float64       `json:"load_avg_5"`
-	LoadAvg15     float64       `json:"load_avg_15"`
-	MemUsedMB     float64       `json:"mem_used_mb"`
-	MemTotalMB    float64       `json:"mem_total_mb"`
-	MemPercent    float64       `json:"mem_percent"`
-	SwapUsedMB    float64       `json:"swap_used_mb"`
-	SwapTotalMB   float64       `json:"swap_total_mb"`
-	DiskUsedGB    float64         `json:"disk_used_gb"`
-	DiskTotalGB   float64         `json:"disk_total_gb"`
-	DiskPercent   float64         `json:"disk_percent"`
-	Disks         []DiskPartition `json:"disks,omitempty"`
-	DiskReadMBps  float64         `json:"disk_read_mbps"`
-	DiskWriteMBps float64         `json:"disk_write_mbps"`
-	NetRxMBps     float64         `json:"net_rx_mbps"`
-	NetTxMBps     float64         `json:"net_tx_mbps"`
-	NetRxPackets  uint64          `json:"net_rx_packets"`
-	NetTxPackets  uint64          `json:"net_tx_packets"`
-	ProcessCount  int             `json:"process_count"`
-	UptimeSec     uint64          `json:"uptime_sec"`
-	TopProcesses  []ProcessInfo   `json:"top_processes,omitempty"`
+	AgentCPUPercent float64         `json:"agent_cpu_percent"`
+	AgentMemMB      float64         `json:"agent_mem_mb"`
+	BufferedSamples int             `json:"buffered_samples"`
+	DroppedSamples  uint64          `json:"dropped_samples"`
+	MemAvailableMB  float64         `json:"mem_available_mb"`
+	ServerID        int             `json:"server_id,omitempty"`
+	Timestamp       time.Time       `json:"timestamp"`
+	CPUPercent      float64         `json:"cpu_percent"`
+	PerCoreCPU      []float64       `json:"per_core_cpu,omitempty"`
+	LoadAvg1        float64         `json:"load_avg_1"`
+	LoadAvg5        float64         `json:"load_avg_5"`
+	LoadAvg15       float64         `json:"load_avg_15"`
+	MemUsedMB       float64         `json:"mem_used_mb"`
+	MemTotalMB      float64         `json:"mem_total_mb"`
+	MemPercent      float64         `json:"mem_percent"`
+	SwapUsedMB      float64         `json:"swap_used_mb"`
+	SwapTotalMB     float64         `json:"swap_total_mb"`
+	DiskUsedGB      float64         `json:"disk_used_gb"`
+	DiskTotalGB     float64         `json:"disk_total_gb"`
+	DiskPercent     float64         `json:"disk_percent"`
+	Disks           []DiskPartition `json:"disks,omitempty"`
+	DiskReadMBps    float64         `json:"disk_read_mbps"`
+	DiskWriteMBps   float64         `json:"disk_write_mbps"`
+	NetRxMBps       float64         `json:"net_rx_mbps"`
+	NetTxMBps       float64         `json:"net_tx_mbps"`
+	NetRxPackets    uint64          `json:"net_rx_packets"`
+	NetTxPackets    uint64          `json:"net_tx_packets"`
+	ProcessCount    int             `json:"process_count"`
+	UptimeSec       uint64          `json:"uptime_sec"`
+	TopProcesses    []ProcessInfo   `json:"top_processes,omitempty"`
 }
 
 // ExecCommandRequest is sent from server to agent.
 type ExecCommandRequest struct {
+	Role       string `json:"role"`
+	Confirmed  bool   `json:"confirmed,omitempty"`
 	Command    string `json:"command"`
 	TimeoutSec int    `json:"timeout_sec"`
 }
@@ -128,6 +171,7 @@ type FileOpRequest struct {
 
 // FileOpResult represents the outcome of a file operation.
 type FileOpResult struct {
+	Exists  bool        `json:"exists,omitempty"`
 	OK      bool        `json:"ok"`
 	Entries []FileEntry `json:"entries,omitempty"`
 	DataB64 string      `json:"data_b64,omitempty"`
@@ -136,33 +180,44 @@ type FileOpResult struct {
 
 // P2PListenRequest instructs the target agent to open a short-lived TLS receiver.
 type P2PListenRequest struct {
-	TransferID int64  `json:"transfer_id"`
-	TargetPath string `json:"target_path"`
-	Token      string `json:"token"`
+	Replace      bool   `json:"replace,omitempty"`
+	AllowAnyPath bool   `json:"allow_any_path,omitempty"`
+	TransferID   int64  `json:"transfer_id"`
+	TargetPath   string `json:"target_path"`
+	Token        string `json:"token"`
 }
 
 // P2PListenReady is returned by the target agent with its ephemeral port and TLS cert fingerprint.
 type P2PListenReady struct {
+	Exists     bool   `json:"exists,omitempty"`
 	TransferID int64  `json:"transfer_id"`
 	ListenAddr string `json:"listen_addr"`
 	CertSHA256 string `json:"cert_sha256"`
 	Error      string `json:"error,omitempty"`
 }
 
-// P2PSendRequest instructs the source agent to stream a file directly to the target agent over TLS.
+// P2PSendRequest instructs the source agent to stream a file or directory directly to the target agent over TLS.
 type P2PSendRequest struct {
-	TransferID int64  `json:"transfer_id"`
-	SourcePath string `json:"source_path"`
-	TargetAddr string `json:"target_addr"`
-	Token      string `json:"token"`
-	CertSHA256 string `json:"cert_sha256"`
+	AllowAnyPath bool   `json:"allow_any_path,omitempty"`
+	TransferID   int64  `json:"transfer_id"`
+	SourcePath   string `json:"source_path"`
+	TargetAddr   string `json:"target_addr"`
+	Token        string `json:"token"`
+	CertSHA256   string `json:"cert_sha256"`
+}
+
+// P2PCancelRequest instructs an agent to abort an in-flight P2P transfer.
+type P2PCancelRequest struct {
+	TransferID int64 `json:"transfer_id"`
 }
 
 // P2PStatusUpdate reports progress/completion of an Agent-to-Agent transfer.
 type P2PStatusUpdate struct {
-	TransferID int64  `json:"transfer_id"`
-	Status     string `json:"status"` // transferring, completed, failed
-	FileSize   int64  `json:"file_size"`
-	SHA256     string `json:"sha256"`
-	Error      string `json:"error,omitempty"`
+	TransferID       int64  `json:"transfer_id"`
+	Status           string `json:"status"` // transferring, completed, failed
+	EntryType        string `json:"entry_type,omitempty"`
+	FileSize         int64  `json:"file_size"`
+	BytesTransferred int64  `json:"bytes_transferred,omitempty"`
+	SHA256           string `json:"sha256"`
+	Error            string `json:"error,omitempty"`
 }

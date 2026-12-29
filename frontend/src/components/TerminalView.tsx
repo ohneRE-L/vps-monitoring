@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Terminal, Play, ShieldAlert } from 'lucide-react';
-import { AuthUser, ServerNode } from '../types';
+import { AuthUser, ServerNode, statusLabels } from '../types';
 import { apiFetch } from '../api';
 
 interface TerminalViewProps {
@@ -28,31 +28,32 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const [command, setCommand] = useState('uptime');
   const [running, setRunning] = useState(false);
   const [history, setHistory] = useState<CmdHistoryItem[]>([]);
-  const [confirmPending, setConfirmPending] = useState<string | null>(null);
+  const [confirmPending, setConfirmPending] = useState<{command:string; token:string} | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
 
   const targetId = selectedServerId ?? servers[0]?.id ?? null;
   const targetServer = servers.find((s) => s.id === targetId);
   const isWindows = targetServer?.os_name?.toLowerCase().includes('windows') ?? false;
   const presets = isWindows
-    ? ['whoami', 'hostname', 'tasklist | more', 'netstat -an | findstr LISTENING']
-    : ['uptime', 'df -h', 'free -m', 'ps aux --sort=-%cpu | head -n 10'];
+    ? ['whoami', 'hostname', 'tasklist', 'netstat -an']
+    : ['uptime', 'df -h', 'free -m', 'ps aux'];
 
-  const exec = async (cmdText: string, confirmed = false) => {
-    if (!targetId) return;
+  const exec = async (cmdText: string, confirmation?: string) => {
+    if (!targetId || running) return;
+    setConfirmPending(null);
     setRunning(true);
     setErrorMsg('');
     try {
       const res = await apiFetch<CmdHistoryItem>(`/api/servers/${targetId}/exec`, {
         method: 'POST',
-        body: JSON.stringify({ command: cmdText, confirmed }),
+        body: JSON.stringify({ command: cmdText, confirmation }),
       });
       setHistory((prev) => [{ ...res, command: cmdText }, ...prev]);
       setConfirmPending(null);
     } catch (err) {
-      const e = err as Error & { requires_confirmation?: boolean };
-      if (e.requires_confirmation) {
-        setConfirmPending(cmdText);
+      const e = err as Error & { confirmation?: string };
+      if (e.confirmation) {
+        setConfirmPending({command:cmdText,token:e.confirmation});
       } else {
         setErrorMsg(e.message);
       }
@@ -62,55 +63,57 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-semibold text-slate-100">Удалённое выполнение команд</h2>
-          <p className="text-sm text-slate-400">
+          <h1 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+            Удалённое выполнение команд
+          </h1>
+          <p className="text-sm text-[var(--text-secondary)]">
             {user.role === 'Operator'
-              ? 'Режим Operator: разрешены безопасные диагностические команды (df, free, uptime, ps, systemctl status, docker ps)'
-              : 'Полный административный доступ с подтверждением опасных операций и записью в аудит'}
+              ? 'Оператор · доступны диагностические команды'
+              : 'Для команд вне списка диагностики требуется разрешение агента и подтверждение.'}
           </p>
         </div>
 
         <select
+          aria-label="Выбор целевого сервера"
           value={targetId ?? ''}
           onChange={(e) => onSelectServer(Number(e.target.value))}
-          className="rounded-lg border border-slate-600 bg-[#1B2336] px-3 py-2 text-sm text-slate-100"
+          className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 text-sm text-[var(--text-primary)]"
         >
           {servers.map((s) => (
             <option key={s.id} value={s.id}>
-              {s.name} ({s.status})
+              {s.name} ({statusLabels[s.status]})
             </option>
           ))}
         </select>
       </div>
 
       {errorMsg && (
-        <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-sm text-red-300">
+        <div className="rounded-lg border border-[var(--status-err-border)] bg-[var(--status-err-soft)] px-4 py-2.5 text-sm text-[var(--status-err)]">
           {errorMsg}
         </div>
       )}
 
       {confirmPending && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/50 bg-amber-500/10 p-4">
-          <div className="flex items-center gap-2.5 text-sm text-amber-200">
-            <ShieldAlert className="h-5 w-5 shrink-0 text-amber-400" />
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-warn-border)] bg-[var(--status-warn-soft)] p-4">
+          <div className="flex items-center gap-2.5 text-sm text-[var(--status-warn)]">
+            <ShieldAlert className="h-5 w-5 shrink-0" />
             <span>
-              Команда <code className="rounded bg-black/30 px-1.5 py-0.5 font-mono">{confirmPending}</code> отмечена как
-              потенциально опасная. Подтвердить выполнение?
+              Выполнить на сервере <b>{targetServer?.name}</b> команду <code className="rounded bg-[var(--bg-inset)] px-1.5 py-0.5 font-mono text-[var(--text-primary)]">{confirmPending.command}</code>?
             </span>
           </div>
           <div className="flex gap-2">
             <button
               onClick={() => setConfirmPending(null)}
-              className="cursor-pointer rounded-lg border border-slate-600 px-3 py-1.5 text-xs text-slate-300"
+              className="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]"
             >
               Отмена
             </button>
             <button
-              onClick={() => exec(confirmPending, true)}
-              className="cursor-pointer rounded-lg bg-red-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-400"
+              onClick={() => exec(confirmPending.command, confirmPending.token)}
+              className="cursor-pointer rounded-lg bg-[var(--status-err-solid)] px-3.5 py-1.5 text-[13px] font-semibold text-white hover:opacity-90"
             >
               Подтвердить и выполнить
             </button>
@@ -121,37 +124,38 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          exec(command, false);
+          exec(command);
         }}
         className="flex gap-2"
       >
         <div className="relative flex-1">
-          <Terminal className="pointer-events-none absolute top-3 left-3.5 h-4 w-4 text-emerald-400" />
+          <Terminal className="pointer-events-none absolute top-3 left-3.5 h-4 w-4 text-[var(--accent-text)]" />
           <input
             type="text"
             value={command}
-            onChange={(e) => setCommand(e.target.value)}
+            onChange={(e) => { setConfirmPending(null); setCommand(e.target.value); }}
             placeholder="Введите команду, например: df -h"
-            className="w-full rounded-lg border border-slate-600 bg-[#0F172A] py-2.5 pr-4 pl-10 font-mono text-sm text-slate-100 outline-none focus:border-emerald-500"
+            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] py-2.5 pr-4 pl-10 font-mono text-sm text-[var(--text-primary)]"
           />
         </div>
         <button
           type="submit"
           disabled={running || !targetId}
-          className="flex cursor-pointer items-center gap-2 rounded-lg bg-[#22C55E] px-5 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+          className="flex min-h-10 cursor-pointer items-center gap-2 rounded-lg bg-[var(--accent)] px-5 py-2.5 text-sm font-semibold text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
         >
           <Play className="h-4 w-4" />
-          {running ? 'Выполнение...' : 'Выполнить'}
+          {running ? 'Выполнение…' : 'Выполнить'}
         </button>
       </form>
 
-      <div className="flex flex-wrap gap-1.5">
+      <div className="flex flex-wrap items-center gap-2 text-[13px]">
+        <span className="text-[var(--text-muted)]">Быстрые команды:</span>
         {presets.map((p) => (
           <button
             key={p}
             type="button"
-            onClick={() => setCommand(p)}
-            className="cursor-pointer rounded-md border border-slate-700 bg-[#1B2336] px-2.5 py-1 font-mono text-xs text-slate-300 transition hover:border-emerald-500/50 hover:text-emerald-400"
+            onClick={() => { setConfirmPending(null); setCommand(p); }}
+            className="cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[13px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
           >
             {p}
           </button>
@@ -160,18 +164,26 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
       <div className="space-y-3">
         {history.map((item, idx) => (
-          <div key={idx} className="rounded-xl border border-slate-700/80 bg-[#0B1120] p-4 font-mono text-xs">
-            <div className="mb-2 flex items-center justify-between border-b border-slate-800 pb-2">
-              <span className="font-semibold text-emerald-400">$ {item.command}</span>
-              <span className="tabular-nums text-slate-400">
+          <div
+            key={idx}
+            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-term)] p-4 font-mono text-[13px]"
+          >
+            <div className="mb-2 flex items-center justify-between border-b border-white/10 pb-2">
+              <span className="font-semibold text-[var(--text-term-prompt)]">$ {item.command}</span>
+              <span className="tabular-nums text-[var(--text-term-muted)]">
                 exit={item.exit_code} · {item.duration_ms} мс
               </span>
             </div>
-            {item.stdout && <pre className="whitespace-pre-wrap text-slate-200">{item.stdout}</pre>}
-            {item.stderr && <pre className="mt-1 whitespace-pre-wrap text-red-400">{item.stderr}</pre>}
-            {item.error && <pre className="mt-1 whitespace-pre-wrap text-amber-400">{item.error}</pre>}
+            {item.stdout && <pre className="whitespace-pre-wrap text-[var(--text-term)]">{item.stdout}</pre>}
+            {item.stderr && <pre className="mt-1 whitespace-pre-wrap text-[var(--text-term-err)]">{item.stderr}</pre>}
+            {item.error && <pre className="mt-1 whitespace-pre-wrap text-[var(--text-term-warn)]">{item.error}</pre>}
           </div>
         ))}
+        {history.length === 0 && (
+          <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] p-6 text-center text-sm text-[var(--text-muted)]">
+            Введите команду или выберите шаблон выше для выполнения на выбранном узле.
+          </div>
+        )}
       </div>
     </div>
   );

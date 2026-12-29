@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Folder, FileText, ArrowUp, FolderPlus, Trash2, Download, Upload, Pencil } from 'lucide-react';
-import { FileEntry, ServerNode } from '../types';
+import { FileEntry, ServerNode, statusLabels } from '../types';
 import { apiFetch, formatBytes } from '../api';
 
 interface FileManagerViewProps {
@@ -16,8 +16,9 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
 }) => {
   const targetId = selectedServerId ?? servers[0]?.id ?? null;
   const targetServer = servers.find((s) => s.id === targetId);
-  const isWindows = targetServer?.os_name?.toLowerCase().includes('windows') ?? false;
-  const defaultRoot = isWindows ? 'C:\\' : '/';
+  const defaultRoot = '.';
+  const request = useRef<AbortController | null>(null);
+  const [loadedPath, setLoadedPath] = useState('');
   const [currentPath, setCurrentPath] = useState(defaultRoot);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [error, setError] = useState('');
@@ -25,82 +26,92 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
 
   const loadDir = async (dirPath: string) => {
     if (!targetId) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
+    setEntries([]);
+    setLoadedPath('');
+    setCurrentPath(dirPath);
     setError('');
     try {
       const res = await apiFetch<{ ok: boolean; entries?: FileEntry[]; error?: string }>(
         `/api/servers/${targetId}/files`,
         {
           method: 'POST',
+          signal: controller.signal,
           body: JSON.stringify({ op: 'list', path: dirPath }),
         }
       );
+      if (controller.signal.aborted) return;
       if (!res.ok) {
         setError(res.error || 'Ошибка чтения каталога');
       } else {
-        const sorted = (res.entries ?? []).sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name));
+        const sorted = (res.entries ?? []).sort(
+          (a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name)
+        );
         setEntries(sorted);
-        setCurrentPath(dirPath);
+        setLoadedPath(dirPath);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ошибка соединения с агентом');
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Ошибка соединения с агентом');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (targetId) {
-      setCurrentPath(defaultRoot);
-      loadDir(defaultRoot);
-    }
-  }, [targetId, defaultRoot]);
+    if (targetId) void loadDir(defaultRoot);
+    return () => request.current?.abort();
+  }, [targetId]);
 
+  const ready = !loading && loadedPath === currentPath;
   const goUp = () => {
-    const sep = currentPath.includes('\\') ? '\\' : '/';
-    const parts = currentPath.replace(/[\\/]+$/, '').split(sep);
-    if (parts.length <= 1) return;
-    parts.pop();
-    const parent = parts.join(sep) || sep;
-    loadDir(parent.endsWith(':') ? parent + '\\' : parent);
+    const pos = currentPath.lastIndexOf('/');
+    loadDir(pos > 0 ? currentPath.slice(0, pos) : '.');
+  };
+
+  const childPath = (name:string) => currentPath === '.' ? name : currentPath + '/' + name;
+  const changeFile = async (body:object) => {
+    const current = request.current;
+    if (!ready || !current || current.signal.aborted) return;
+    try {
+      const res = await apiFetch<{ok:boolean;error?:string}>(`/api/servers/${targetId}/files`, {
+        method:'POST', body:JSON.stringify(body), signal:current.signal,
+      });
+      if (current.signal.aborted) return;
+      if (!res.ok) setError(res.error || 'Ошибка операции');
+      else void loadDir(currentPath);
+    } catch (error) {
+      if (!current.signal.aborted) setError(error instanceof Error ? error.message : 'Ошибка операции');
+    }
   };
 
   const handleCreateDir = async () => {
-    const name = prompt('Имя новой папки:');
-    if (!name || !targetId) return;
-    const sep = currentPath.includes('\\') ? '\\' : '/';
-    const full = currentPath.endsWith(sep) ? currentPath + name : currentPath + sep + name;
-    await apiFetch(`/api/servers/${targetId}/files`, {
-      method: 'POST',
-      body: JSON.stringify({ op: 'mkdir', path: full }),
-    });
-    loadDir(currentPath);
+    const name = prompt('Имя новой папки');
+    if (name) await changeFile({op:'mkdir',path:childPath(name)});
   };
 
   const handleDelete = async (entry: FileEntry) => {
-    if (!targetId || !confirm(`Удалить «${entry.name}»?`)) return;
-    const res = await apiFetch<{ ok: boolean; error?: string }>(`/api/servers/${targetId}/files`, {
-      method: 'POST',
-      body: JSON.stringify({ op: 'delete', path: entry.path }),
-    });
-    if (!res.ok) {
-      setError(res.error || 'Удаление запрещено');
-    } else {
-      loadDir(currentPath);
+    if (confirm(`Удалить «${entry.path}» на сервере «${targetServer?.name}»?`)) {
+      await changeFile({op:'delete',path:entry.path});
     }
   };
 
   const handleDownload = async (entry: FileEntry) => {
     if (!targetId) return;
+    const current = request.current;
+    if (!current || !ready) return;
     const res = await apiFetch<{ ok: boolean; data_b64?: string; error?: string }>(`/api/servers/${targetId}/files`, {
-      method: 'POST',
+      method: 'POST', signal:current.signal,
       body: JSON.stringify({ op: 'read', path: entry.path }),
-    });
-    if (!res.ok || !res.data_b64) {
+    }).catch((e:Error) => ({ok:false,error:e.message,data_b64:undefined}));
+    if (current.signal.aborted) return;
+    if (!res.ok) {
       setError(res.error || 'Ошибка скачивания');
       return;
     }
-    const bytes = Uint8Array.from(atob(res.data_b64), (c) => c.charCodeAt(0));
+    const bytes = Uint8Array.from(atob(res.data_b64 ?? ''), (c) => c.charCodeAt(0));
     const blob = new Blob([bytes]);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -114,41 +125,20 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
     if (!targetId) return;
     const input = prompt('Новое имя или полный путь (для перемещения):', entry.name);
     if (!input || input === entry.name || input === entry.path) return;
-    let newPath = input;
-    if (!input.includes('/') && !input.includes('\\')) {
-      const sep = entry.path.includes('\\') ? '\\' : '/';
-      const idx = entry.path.lastIndexOf(sep);
-      const parent = idx >= 0 ? entry.path.slice(0, idx + 1) : '';
-      newPath = parent + input;
-    }
-    const res = await apiFetch<{ ok: boolean; error?: string }>(`/api/servers/${targetId}/files`, {
-      method: 'POST',
-      body: JSON.stringify({ op: 'rename', path: entry.path, new_path: newPath }),
-    });
-    if (!res.ok) {
-      setError(res.error || 'Ошибка переименования/перемещения');
-    } else {
-      loadDir(currentPath);
-    }
+    await changeFile({op:'rename',path:entry.path,new_path:input.includes('/') ? input : childPath(input)});
   };
 
   const handleUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const input = e.target;
     const file = input.files?.[0];
     if (!file || !targetId) return;
+    if (file.size > 10 * 1024 * 1024) { setError('Для файлов больше 10 МиБ используйте P2P'); input.value=''; return; }
     const reader = new FileReader();
     reader.onload = async () => {
       try {
         const result = typeof reader.result === 'string' ? reader.result : '';
         const b64 = result.includes(',') ? result.split(',')[1] : result;
-        const sep = currentPath.includes('\\') ? '\\' : '/';
-        const targetPath = currentPath.endsWith(sep) ? currentPath + file.name : currentPath + sep + file.name;
-        const res = await apiFetch<{ ok: boolean; error?: string }>(`/api/servers/${targetId}/files`, {
-          method: 'POST',
-          body: JSON.stringify({ op: 'write', path: targetPath, data_b64: b64 }),
-        });
-        if (!res.ok) setError(res.error || 'Ошибка загрузки');
-        else loadDir(currentPath);
+        await changeFile({op:'write', path:childPath(file.name),data_b64:b64});
       } finally {
         input.value = '';
       }
@@ -164,26 +154,30 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-semibold text-slate-100">Файловый менеджер</h2>
-          <p className="text-sm text-slate-400">Управление файловой системой с защитой системных путей</p>
+          <h1 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">Файловый менеджер</h1>
+          <p className="text-sm text-[var(--text-secondary)]">Рабочий каталог агента · используйте относительные пути</p>
         </div>
         <select
+          aria-label="Выбор сервера"
           value={targetId ?? ''}
           onChange={(e) => onSelectServer(Number(e.target.value))}
-          className="rounded-lg border border-slate-600 bg-[#1B2336] px-3 py-2 text-sm text-slate-100"
+          className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 text-sm text-[var(--text-primary)]"
         >
           {servers.map((s) => (
             <option key={s.id} value={s.id}>
-              {s.name} ({s.status})
+              {s.name} ({statusLabels[s.status]})
             </option>
           ))}
         </select>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-700/70 bg-[#1B2336] p-3">
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
         <button
+          disabled={!ready || currentPath === '.'}
           onClick={goUp}
-          className="cursor-pointer rounded-lg border border-slate-600 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+          title="Вверх"
+          aria-label="Перейти на уровень вверх"
+          className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-strong)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
         >
           <ArrowUp className="h-4 w-4" />
         </button>
@@ -192,96 +186,106 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
           value={currentPath}
           onChange={(e) => setCurrentPath(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && loadDir(currentPath)}
-          className="min-w-48 flex-1 rounded-lg border border-slate-600 bg-[#0F172A] px-3 py-1.5 font-mono text-xs text-slate-100"
+          className="min-w-48 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-inset)] px-3 py-1.5 font-mono text-[13px] text-[var(--text-primary)]"
         />
         <button
           onClick={() => loadDir(currentPath)}
-          className="cursor-pointer rounded-lg bg-slate-700 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-600"
+          className="cursor-pointer rounded-lg border border-[var(--border-strong)] px-3 py-1.5 text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
         >
           Открыть
         </button>
         <button
+          disabled={!ready}
           onClick={handleCreateDir}
-          className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-600 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+          className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
         >
-          <FolderPlus className="h-3.5 w-3.5" />
+          <FolderPlus className="h-4 w-4" />
           Папка
         </button>
-        <label className="flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#22C55E] px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400">
-          <Upload className="h-3.5 w-3.5" />
+        <label className="flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[13px] font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-hover)]">
+          <Upload className="h-4 w-4" />
           Загрузить
-          <input type="file" onChange={handleUpload} className="hidden" />
+          <input type="file" disabled={!ready} onChange={handleUpload} className="hidden" />
         </label>
       </div>
 
       {error && (
-        <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2 text-sm text-red-300">
+        <div className="rounded-lg border border-[var(--status-err-border)] bg-[var(--status-err-soft)] px-4 py-2.5 text-sm text-[var(--status-err)]">
           {error}
         </div>
       )}
 
-      <div className="overflow-hidden rounded-xl border border-slate-700/70 bg-[#1B2336]">
-        <table className="w-full text-left text-xs">
+      <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <table className="w-full text-left text-sm">
           <thead>
-            <tr className="border-b border-slate-700 bg-[#272F42]/50 text-slate-400">
+            <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-muted)]/60 text-[13px] font-medium text-[var(--text-secondary)]">
               <th className="px-4 py-2.5">Имя</th>
               <th className="px-4 py-2.5">Размер</th>
               <th className="px-4 py-2.5">Права</th>
               <th className="px-4 py-2.5 text-right">Действия</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-800">
+          <tbody className="divide-y divide-[var(--border-subtle)]">
             {loading ? (
               <tr>
-                <td colSpan={4} className="px-4 py-8 text-center text-slate-400">
-                  Загрузка каталога...
+                <td colSpan={4} className="px-4 py-8 text-center text-sm text-[var(--text-muted)]">
+                  Загрузка каталога…
+                </td>
+              </tr>
+            ) : !ready || entries.length === 0 ? (
+              <tr>
+                <td colSpan={4} className="px-4 py-8 text-center text-sm text-[var(--text-muted)]">
+                  {ready ? 'Каталог пуст' : 'Откройте каталог для просмотра'}
                 </td>
               </tr>
             ) : (
               entries.map((entry) => (
-                <tr key={entry.path} className="hover:bg-slate-800/40">
+                <tr key={entry.path} className="transition-colors hover:bg-[var(--bg-surface-hover)]">
                   <td className="px-4 py-2.5">
                     {entry.is_dir ? (
                       <button
                         onClick={() => loadDir(entry.path)}
-                        className="flex cursor-pointer items-center gap-2 font-medium text-emerald-400 hover:underline"
+                        className="flex cursor-pointer items-center gap-2 font-medium text-[var(--accent-text)] hover:underline"
                       >
-                        <Folder className="h-4 w-4" />
+                        <Folder className="h-4 w-4 shrink-0" />
                         {entry.name}
                       </button>
                     ) : (
-                      <span className="flex items-center gap-2 text-slate-200">
-                        <FileText className="h-4 w-4 text-slate-400" />
+                      <span className="flex items-center gap-2 text-[var(--text-primary)]">
+                        <FileText className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
                         {entry.name}
                       </span>
                     )}
                   </td>
-                  <td className="px-4 py-2.5 font-mono tabular-nums text-slate-400">
+                  <td className="px-4 py-2.5 text-[13px] tabular-nums text-[var(--text-secondary)]">
                     {entry.is_dir ? '—' : formatBytes(entry.size)}
                   </td>
-                  <td className="px-4 py-2.5 font-mono text-slate-400">{entry.mode}</td>
+                  <td className="px-4 py-2.5 font-mono text-[13px] text-[var(--text-muted)]">{entry.mode}</td>
                   <td className="px-4 py-2.5 text-right">
                     <div className="inline-flex items-center gap-1">
                       {!entry.is_dir && (
                         <button
                           onClick={() => handleDownload(entry)}
                           title="Скачать"
-                          className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-100"
+                          aria-label={`Скачать ${entry.name}`}
+                          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
                         >
                           <Download className="h-3.5 w-3.5" />
                         </button>
                       )}
                       <button
                         onClick={() => handleRename(entry)}
-                        title="Переименовать"
-                        className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-100"
+                        title="Переименовать / переместить"
+                        aria-label={`Переименовать ${entry.name}`}
+                        className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
                       >
                         <Pencil className="h-3.5 w-3.5" />
                       </button>
                       <button
                         onClick={() => handleDelete(entry)}
                         title="Удалить"
-                        className="cursor-pointer rounded p-1 text-slate-400 hover:bg-red-500/20 hover:text-red-400"
+                        aria-label={`Удалить ${entry.name}`}
+                        className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)]"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>

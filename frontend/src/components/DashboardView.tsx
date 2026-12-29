@@ -1,75 +1,82 @@
 import React, { useState } from 'react';
-import {
-  Server,
-  Plus,
-  Trash2,
-  Pencil,
-  Activity,
-  Network,
-  AlertTriangle,
-  Copy,
-  Check,
-  X,
-} from 'lucide-react';
-import { AlertItem, AuthUser, ServerNode } from '../types';
+import { Plus, Trash2, Pencil, Copy, Check, X, ChevronDown, ChevronRight, LayoutGrid, List,
+  CircleAlert, TriangleAlert, ArrowUpRight, Server } from 'lucide-react';
+import { AlertPage, AuthUser, ServerNode, statusLabels } from '../types';
 import { apiFetch, formatUptime } from '../api';
 import { PinnedChartsSection } from './PinnedChartsSection';
+import { OutgoingTraffic, readPinnedTraffic, writePinnedTraffic } from './OutgoingTraffic';
+import { Dialog } from './Dialog';
+import { Incident } from './Incident';
 
 interface DashboardViewProps {
   user: AuthUser;
   servers: ServerNode[];
-  alerts: AlertItem[];
+  summary?: AlertPage;
   onSelectServer: (id: number) => void;
+  onOpenAlerts: () => void;
   onRefresh: () => void;
+  loading: boolean;
+  failed: boolean;
+  port?: number;
+  paused: boolean;
 }
 
-const StatusBadge: React.FC<{ status: ServerNode['status'] }> = ({ status }) => {
-  const map = {
-    online: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400',
-    warning: 'border-amber-500/40 bg-amber-500/15 text-amber-400',
-    offline: 'border-red-500/40 bg-red-500/15 text-red-400',
-  };
-  const labels = {
-    online: 'Online',
-    warning: 'Warning',
-    offline: 'Offline',
-  };
+const priority = { offline: 0, warning: 1, online: 2 };
+const viewKey = 'infrapulse_server_view';
+const percent = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
+
+function Gauge({ label, value }: { label: string; value: number }) {
   return (
-    <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${map[status]}`}>
-      <span
-        className={`h-1.5 w-1.5 rounded-full ${
-          status === 'online' ? 'bg-emerald-400' : status === 'warning' ? 'bg-amber-400' : 'bg-red-400'
-        }`}
-      />
-      {labels[status]}
+    <span className="gauge" data-hot={value > 90}>
+      <span className="gauge-name">{label}</span>
+      <span className="meter"><span style={{ width: Math.min(100, Math.max(0, value)) + '%' }} /></span>
+      <strong>{percent.format(value)}%</strong>
     </span>
   );
-};
+}
 
-const MetricBar: React.FC<{ label: string; value: number; detail: string }> = ({ label, value, detail }) => {
-  const clamped = Math.min(100, Math.max(0, value));
-  const barColor =
-    clamped > 90 ? 'bg-red-500' : clamped > 75 ? 'bg-amber-500' : 'bg-emerald-500';
+function Incidents({ summary, onOpen, onIncident }: { summary: AlertPage; onOpen: () => void; onIncident: (id:number) => void }) {
+  const [expanded, setExpanded] = useState(false);
+  const first = summary.items[0];
+  if (!first) return null;
+  const Icon = first.severity === 'critical' ? CircleAlert : TriangleAlert;
+  const remaining = summary.total - 1;
+  const plural = new Intl.PluralRules('ru').select(remaining);
+  const noun = plural === 'one' ? 'инцидент' : plural === 'few' ? 'инцидента' : 'инцидентов';
   return (
-    <div>
-      <div className="mb-1 flex items-center justify-between text-xs">
-        <span className="text-slate-400">{label}</span>
-        <span className="font-mono tabular-nums text-slate-200">{detail}</span>
-      </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-        <div className={`h-full rounded-full transition-all duration-300 ${barColor}`} style={{ width: `${clamped}%` }} />
-      </div>
-    </div>
+    <section className="incident" data-severity={first.severity} aria-label="Активные инциденты">
+      <button className="incident-title" onClick={() => remaining ? setExpanded(!expanded) : onIncident(first.id)}
+        aria-expanded={remaining ? expanded : undefined}>
+        <Icon />
+        <span><b>{first.server_name}</b> · {first.message.replace(first.server_name + ': ', '')}</span>
+        <span className="incident-count">{remaining ? expanded ? 'Свернуть' : 'Ещё ' + remaining + ' ' + noun : 'Подробнее'}</span>
+        {remaining ? <ChevronDown className="arrow" /> : <ChevronRight />}
+      </button>
+      {expanded && remaining > 0 && <div className="incident-rest">
+        {summary.items.map(a => <div key={a.id}><TriangleAlert /><button className="cursor-pointer text-left hover:underline" onClick={() => onIncident(a.id)}>{a.message}</button></div>)}
+        <button className="soft-btn" onClick={onOpen}>Все активные инциденты ({summary.total}) <ArrowUpRight /></button>
+      </div>}
+    </section>
   );
-};
+}
 
-export const DashboardView: React.FC<DashboardViewProps> = ({
-  user,
-  servers,
-  alerts,
-  onSelectServer,
-  onRefresh,
-}) => {
+function lastSeen(server: ServerNode) {
+  if (!server.last_seen_at) return 'Агент ещё не подключался';
+  const date = new Date(server.last_seen_at);
+  const day = date.toDateString() === new Date().toDateString() ? '' : date.toLocaleDateString('ru-RU') + ' ';
+  return 'Последний отклик ' + day + 'в ' + date.toLocaleTimeString('ru-RU');
+}
+
+export function DashboardView({
+  user, servers, summary, onSelectServer, onRefresh, onOpenAlerts, failed, loading, paused, port,
+}: DashboardViewProps) {
+  const [layout, setLayout] = useState<'list' | 'cards'>(() => {
+    try { return localStorage.getItem(viewKey) === 'cards' ? 'cards' : 'list'; } catch { return 'list'; }
+  });
+  const [expanded, setExpanded] = useState<number | null>(null);
+  const [incident, setIncident] = useState<number>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
   const [showAdd, setShowAdd] = useState(false);
   const [editingServer, setEditingServer] = useState<ServerNode | null>(null);
   const [newName, setNewName] = useState('');
@@ -80,211 +87,196 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     ip_address: string;
   } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [pinnedTraffic, setPinnedTraffic] = useState<number[]>(() => readPinnedTraffic(user.id));
 
-  const onlineCount = servers.filter((s) => s.status === 'online').length;
-  const warningCount = servers.filter((s) => s.status === 'warning').length;
-  const offlineCount = servers.filter((s) => s.status === 'offline').length;
-  const activeAlerts = alerts.filter((a) => a.status === 'active').length;
-
-  const handleAddServer = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (editingServer) {
-      await apiFetch(`/api/servers/${editingServer.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ name: newName, ip_address: newIP }),
-      });
-      setEditingServer(null);
-      setShowAdd(false);
-      setNewName('');
-      setNewIP('');
-      onRefresh();
+  const savePinnedTraffic = (next: number[]) => {
+    if (!writePinnedTraffic(user.id, next)) {
+      setError('Браузер не сохранил закреплённый блок трафика.');
       return;
     }
-    const res = await apiFetch<{ agent_uid: string; agent_token: string; ip_address: string }>('/api/servers', {
-      method: 'POST',
-      body: JSON.stringify({ name: newName, ip_address: newIP }),
-    });
-    setCreatedAgent(res);
-    setNewName('');
-    setNewIP('');
-    onRefresh();
+    setError('');
+    setPinnedTraffic(next);
   };
 
-  const openEditModal = (e: React.MouseEvent, srv: ServerNode) => {
-    e.stopPropagation();
+  const pinTraffic = (serverId: number) => {
+    if (!pinnedTraffic.includes(serverId)) savePinnedTraffic([...pinnedTraffic, serverId]);
+    requestAnimationFrame(() => document.getElementById('outgoing-traffic-' + serverId)?.scrollIntoView({ block: 'nearest' }));
+  };
+
+  const unpinTraffic = (serverId: number) => {
+    savePinnedTraffic(pinnedTraffic.filter(id => id !== serverId));
+  };
+
+
+  const admin = user.role === 'Administrator';
+  const ordered = [...servers].sort((a,b) => priority[a.status] - priority[b.status]);
+  const totals = [
+    ['Всего узлов', servers.length, 'all'],
+    ['В норме', servers.filter(s => s.status === 'online').length, 'online'],
+    ['Предупреждения', servers.filter(s => s.status === 'warning').length, 'warning'],
+    ['Недоступны', servers.filter(s => s.status === 'offline').length, 'offline'],
+  ] as const;
+
+  const openForm = (server: ServerNode | null) => {
+    setError('');
+    setCopied(false);
     setCreatedAgent(null);
-    setEditingServer(srv);
-    setNewName(srv.name);
-    setNewIP(srv.ip_address);
+    setEditingServer(server);
+    setNewName(server?.name ?? '');
+    setNewIP(server?.ip_address ?? '');
     setShowAdd(true);
   };
 
-  const handleDelete = async (e: React.MouseEvent, id: number, name: string) => {
-    e.stopPropagation();
-    if (!confirm(`Удалить сервер «${name}» и всю его историю метрик?`)) return;
-    await apiFetch(`/api/servers/${id}`, { method: 'DELETE' });
-    onRefresh();
+  const handleAddServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (saving) return;
+    setSaving(true);
+    setError('');
+    try {
+      if (editingServer) {
+        await apiFetch(`/api/servers/${editingServer.id}`, {
+          method: 'PUT',
+          body: JSON.stringify({ name: newName, ip_address: newIP }),
+        });
+        setEditingServer(null);
+        setShowAdd(false);
+        setNewName('');
+        setNewIP('');
+        onRefresh();
+        return;
+      }
+      const res = await apiFetch<{ agent_uid: string; agent_token: string; ip_address: string }>('/api/servers', {
+        method: 'POST',
+        body: JSON.stringify({ name: newName, ip_address: newIP }),
+      });
+      setCreatedAgent(res);
+      setNewName('');
+      setNewIP('');
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка сохранения');
+    } finally { setSaving(false); }
+  };
+
+  const handleDelete = async (server: ServerNode) => {
+    if (!confirm('Удалить сервер «' + server.name + '» и всю его историю метрик?')) return;
+    setError('');
+    try {
+      await apiFetch('/api/servers/' + server.id, { method: 'DELETE' });
+      setExpanded(null);
+      onRefresh();
+    } catch { setError('Не удалось удалить сервер'); }
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-xl font-semibold text-slate-100">Обзор инфраструктуры</h2>
-          <p className="text-sm text-slate-400">Непрерывный Push-мониторинг узлов в реальном времени</p>
-        </div>
-        {user.role === 'Administrator' && (
-          <button
-            onClick={() => {
-              setCreatedAgent(null);
-              setEditingServer(null);
-              setNewName('');
-              setNewIP('');
-              setShowAdd(true);
-            }}
-            className="flex cursor-pointer items-center gap-2 rounded-lg bg-[#22C55E] px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
-          >
-            <Plus className="h-4 w-4" />
-            Добавить сервер
-          </button>
-        )}
+    <div className="overview">
+      <h1 className="sr-only">Обзор узлов</h1>
+      <div className="node-totals">
+        {totals.map(([label, count, kind]) => (
+          <div key={kind} data-kind={kind}><b>{loading ? '—' : count}</b><span>{label}</span></div>
+        ))}
       </div>
-
-      {/* KPI Summary */}
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <div className="rounded-xl border border-slate-700/70 bg-[#1B2336] p-4">
-          <div className="text-xs font-medium text-slate-400">Всего серверов</div>
-          <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-slate-100">{servers.length}</div>
+      {summary && <Incidents summary={summary} onOpen={onOpenAlerts} onIncident={setIncident} />}
+      {incident && <Incident id={incident} user={user} close={() => setIncident(undefined)} refresh={onRefresh} />}
+      <div className="nodes-toolbar">
+        <div className="view-switch" role="group" aria-label="Режим отображения серверов">
+          {(['list', 'cards'] as const).map(mode => {
+            const Icon = mode === 'list' ? List : LayoutGrid;
+            return <button key={mode} aria-pressed={mode === layout} onClick={() => {
+              setLayout(mode);
+              try { localStorage.setItem(viewKey, mode); } catch { /* Private browsing */ }
+            }}><Icon />{mode === 'list' ? 'Список' : 'Карточки'}</button>;
+          })}
         </div>
-        <div className="rounded-xl border border-emerald-500/25 bg-[#1B2336] p-4">
-          <div className="text-xs font-medium text-emerald-400">В сети (Online)</div>
-          <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-emerald-400">{onlineCount}</div>
-        </div>
-        <div className="rounded-xl border border-amber-500/25 bg-[#1B2336] p-4">
-          <div className="text-xs font-medium text-amber-400">Предупреждения (Warning)</div>
-          <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-amber-400">{warningCount}</div>
-        </div>
-        <div className="rounded-xl border border-red-500/25 bg-[#1B2336] p-4">
-          <div className="text-xs font-medium text-red-400">Недоступны / Алерты</div>
-          <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-red-400">
-            {offlineCount} / {activeAlerts}
-          </div>
-        </div>
+        {admin && <button className="primary-btn" onClick={() => openForm(null)} aria-label="Добавить сервер">
+          <Plus /><span>Добавить<span className="add-suffix"> сервер</span></span>
+        </button>}
       </div>
-
-      {/* Active Alerts Strip */}
-      {activeAlerts > 0 && (
-        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3">
-          <div className="flex items-center gap-2 text-sm font-medium text-amber-300">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>Активные инциденты ({activeAlerts}):</span>
-            <span className="truncate text-amber-200/90">
-              {alerts.find((a) => a.status === 'active')?.message}
-            </span>
+      {error && !showAdd && <p role="alert" className="data-error">{error}</p>}
+      {ordered.length ? (
+        <section className={'nodes ' + layout} aria-label="Серверы">
+          <div className="node-caption" aria-hidden="true">
+            <span>Сервер</span><span>Состояние</span><span>CPU</span><span>RAM</span><span>Диск</span>
           </div>
-        </div>
-      )}
-
-      {/* Pinned Custom Charts */}
-      <PinnedChartsSection servers={servers} />
-
-      {/* Server Cards Grid */}
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {servers.map((srv) => {
-          const t = srv.latest;
-          return (
-            <div
-              key={srv.id}
-              onClick={() => onSelectServer(srv.id)}
-              className="group cursor-pointer rounded-xl border border-slate-700/70 bg-[#1B2336] p-5 transition hover:border-emerald-500/50 hover:bg-[#1E293B]"
-            >
-              <div className="mb-4 flex items-start justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-slate-700 bg-[#272F42] text-slate-200">
-                    <Server className="h-5 w-5" />
+          {ordered.map(srv => {
+            const t = srv.status === 'offline' ? undefined : srv.latest;
+            const open = expanded === srv.id;
+            const warning = srv.status === 'warning' && t && Math.max(t.cpu_percent,t.mem_percent,t.disk_percent,...(t.disks ?? []).map(d=>d.used_percent)) > 90;
+            return (
+              <article key={srv.id} className="node" data-kind={srv.status}>
+                <div className="node-data">
+                  <div className="node-host">
+                    <button className="node-name" aria-label={'Открыть ' + srv.name} onClick={() => onSelectServer(srv.id)}>{srv.name}</button>
+                    <span>{srv.ip_address}</span>
                   </div>
-                  <div>
-                    <h3 className="font-semibold text-slate-100 group-hover:text-emerald-400 transition">
-                      {srv.name}
-                    </h3>
-                    <div className="font-mono text-xs text-slate-400">
-                      {srv.ip_address} · {srv.os_name} · v{srv.agent_ver || '1.0.0'}
-                    </div>
+                  <span className="node-status">{warning ? 'Перегрузка' : statusLabels[srv.status]}</span>
+                  {t ? <>
+                    <Gauge label="CPU" value={t.cpu_percent} />
+                    <Gauge label="RAM" value={t.mem_percent} />
+                    <Gauge label="Диск" value={t.disk_percent} />
+                  </> : <span className="node-unavailable">{srv.status === 'offline' ? lastSeen(srv) : 'Ожидание данных…'}</span>}
+                  <button className="node-expand" aria-label={(open ? 'Свернуть ' : 'Сведения и действия для ') + srv.name}
+                    aria-expanded={open} aria-controls={'node-' + srv.id} onClick={() => setExpanded(open ? null : srv.id)}>
+                    <ChevronDown className="arrow" />
+                  </button>
+                </div>
+                <div className="node-meta" id={'node-' + srv.id} hidden={!open}>
+                  <div className="node-facts">
+                    <b>{srv.os_name} {srv.os_version}</b>
+                    {srv.agent_ver && <span>Агент {srv.agent_ver}</span>}
+                    {!!srv.cpu_cores && <span>Ядер CPU {srv.cpu_cores}</span>}
+                    {!!srv.mem_total_mb && <span>{percent.format(srv.mem_total_mb/1024)} ГБ ОЗУ</span>}
+                    {t && <>
+                      <span>Диск {percent.format(t.disk_total_gb)} ГБ</span>
+                      <span>В работе {formatUptime(t.uptime_sec)}</span>
+                      <span>Процессов {t.process_count}</span>
+                      <span>↓ {t.net_rx_mbps.toFixed(2)} ↑ {t.net_tx_mbps.toFixed(2)} МБ/с</span>
+                    </>}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button className="soft-btn" onClick={() => onSelectServer(srv.id)}>Подробнее <ArrowUpRight /></button>
+                    {admin && <>
+                      <button className="icon-btn" onClick={() => openForm(srv)} aria-label={'Редактировать ' + srv.name} title="Редактировать сервер"><Pencil /></button>
+                      <button className="icon-btn danger" onClick={() => handleDelete(srv)} aria-label={'Удалить ' + srv.name} title="Удалить сервер"><Trash2 /></button>
+                    </>}
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <StatusBadge status={srv.status} />
-                  {user.role === 'Administrator' && (
-                    <>
-                      <button
-                        onClick={(e) => openEditModal(e, srv)}
-                        title="Редактировать сервер"
-                        className="cursor-pointer rounded p-1 text-slate-500 transition hover:bg-slate-700/70 hover:text-slate-200"
-                      >
-                        <Pencil className="h-4 w-4" />
-                      </button>
-                      <button
-                        onClick={(e) => handleDelete(e, srv.id, srv.name)}
-                        title="Удалить сервер"
-                        className="cursor-pointer rounded p-1 text-slate-500 transition hover:bg-red-500/15 hover:text-red-400"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              <div className="space-y-3">
-                <MetricBar
-                  label="CPU"
-                  value={t?.cpu_percent ?? 0}
-                  detail={t ? `${t.cpu_percent.toFixed(1)}% (${srv.cpu_cores || '—'} ядер)` : '—'}
-                />
-                <MetricBar
-                  label="RAM"
-                  value={t?.mem_percent ?? 0}
-                  detail={
-                    t
-                      ? `${t.mem_percent.toFixed(1)}% (${Math.round(t.mem_used_mb)}/${Math.round(t.mem_total_mb)} МБ)`
-                      : '—'
-                  }
-                />
-                <MetricBar
-                  label="Диск"
-                  value={t?.disk_percent ?? 0}
-                  detail={
-                    t
-                      ? `${t.disk_percent.toFixed(1)}% (${t.disk_used_gb.toFixed(1)}/${t.disk_total_gb.toFixed(1)} ГБ)`
-                      : '—'
-                  }
-                />
-              </div>
-
-              <div className="mt-4 flex items-center justify-between border-t border-slate-700/60 pt-3 text-xs text-slate-400 tabular-nums">
-                <span className="flex items-center gap-1">
-                  <Network className="h-3.5 w-3.5" />
-                  {t ? `↓${t.net_rx_mbps.toFixed(2)} ↑${t.net_tx_mbps.toFixed(2)} МБ/с` : 'Нет потока'}
-                </span>
-                <span className="flex items-center gap-2">
-                  {t && <span>{t.process_count} проц.</span>}
-                  <span className="flex items-center gap-1">
-                    <Activity className="h-3.5 w-3.5" />
-                    {formatUptime(t?.uptime_sec ?? srv.uptime_sec)}
-                  </span>
-                </span>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Add Server Modal */}
+              </article>
+            );
+          })}
+        </section>
+      ) : <div className="empty-nodes" role="status"><Server />
+        {failed ? 'Список серверов недоступен' : loading ? 'Загрузка серверов…' : 'Серверов пока нет'}
+      </div>}
+      <PinnedChartsSection
+        servers={servers}
+        paused={paused}
+        loaded={!loading}
+        userId={user.id}
+        pinnedTraffic={pinnedTraffic}
+        onPinTraffic={user.role !== 'Viewer' ? pinTraffic : undefined}
+      />
+      {user.role !== 'Viewer' && !loading && pinnedTraffic.map(id => {
+        const srv = servers.find(s => s.id === id);
+        if (!srv) return null;
+        return (
+          <OutgoingTraffic
+            key={srv.id}
+            id={'outgoing-traffic-' + srv.id}
+            serverId={srv.id}
+            serverName={srv.name}
+            offline={srv.status === 'offline'}
+            paused={paused}
+            onOpenServer={() => onSelectServer(srv.id)}
+            onRemove={() => unpinTraffic(srv.id)}
+          />
+        );
+      })}
       {showAdd && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-[#1B2336] p-6 shadow-2xl">
+        <Dialog label={editingServer ? 'Редактирование сервера' : 'Регистрация нового сервера'} onClose={() => setShowAdd(false)}>
+          <div className="card-modal w-full max-w-lg rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-6">
             <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-lg font-semibold text-slate-100">
+              <h3 className="text-base font-semibold text-[var(--text-primary)]">
                 {editingServer ? 'Редактирование сервера' : 'Регистрация нового сервера'}
               </h3>
               <button
@@ -292,33 +284,39 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   setShowAdd(false);
                   setEditingServer(null);
                 }}
-                className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-100"
+                aria-label="Закрыть окно"
+                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
               >
-                <X className="h-5 w-5" />
+                <X className="h-4 w-4" />
               </button>
             </div>
 
+            {error && <p role="alert" className="mb-3 text-sm text-[var(--status-err)]">{error}</p>}
             {!createdAgent ? (
               <form onSubmit={handleAddServer} className="space-y-4">
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-300">Символьное имя узла</label>
+                  <label htmlFor="server-name" className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+                    Символьное имя узла
+                  </label>
                   <input
-                    type="text"
+                    id="server-name" type="text"
                     placeholder="например: VPS-02 (Production)"
                     value={newName}
                     onChange={(e) => setNewName(e.target.value)}
-                    className="w-full rounded-lg border border-slate-600 bg-[#0F172A] px-3 py-2 text-sm text-slate-100 outline-none focus:border-emerald-500"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-inset)] px-3.5 py-2 text-sm text-[var(--text-primary)]"
                     required
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-300">IP-адрес</label>
+                  <label htmlFor="server-ip" className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+                    IP-адрес
+                  </label>
                   <input
                     type="text"
-                    placeholder="192.168.1.50"
+                    id="server-ip" placeholder="192.168.1.50"
                     value={newIP}
                     onChange={(e) => setNewIP(e.target.value)}
-                    className="w-full rounded-lg border border-slate-600 bg-[#0F172A] px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-emerald-500"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-inset)] px-3.5 py-2 font-mono text-sm text-[var(--text-primary)]"
                     required
                   />
                 </div>
@@ -329,13 +327,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       setShowAdd(false);
                       setEditingServer(null);
                     }}
-                    className="cursor-pointer rounded-lg border border-slate-600 px-4 py-2 text-sm text-slate-300 hover:bg-slate-800"
+                    className="cursor-pointer rounded-lg border border-[var(--border-strong)] px-4 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]"
                   >
                     Отмена
                   </button>
                   <button
                     type="submit"
-                    className="cursor-pointer rounded-lg bg-[#22C55E] px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400"
+                    className="cursor-pointer rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-hover)]"
                   >
                     {editingServer ? 'Сохранить' : 'Создать и выпустить токен'}
                   </button>
@@ -344,48 +342,49 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             ) : (() => {
               const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
               const wsHost =
-                window.location.port === '5173'
-                  ? `${window.location.hostname}:8080`
+                import.meta.env.DEV && port
+                  ? `${window.location.hostname}:${port}`
                   : window.location.host;
               const wsUrl = `${wsProto}//${wsHost}/ws/agent`;
               const installCmd = `curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install-agent.sh | sudo bash -s -- -s ${wsUrl} -u ${createdAgent.agent_uid} -t ${createdAgent.agent_token} -l ${createdAgent.ip_address}`;
               const agentCmd = `server-agent -server ${wsUrl} -uid ${createdAgent.agent_uid} -token ${createdAgent.agent_token} -listen-ip ${createdAgent.ip_address}`;
               return (
                 <div className="space-y-4">
-                  <p className="text-sm text-emerald-300">
+                  <p className="text-sm text-[var(--status-ok)]">
                     Узел зарегистрирован ({createdAgent.ip_address}). Установите агент как systemd-службу одной командой:
                   </p>
-                  <div className="break-all rounded-lg border border-emerald-500/30 bg-[#0F172A] p-3 font-mono text-xs text-slate-200">
+                  <div className="break-all rounded-lg border border-[var(--accent-border)] bg-[var(--bg-inset)] p-3 font-mono text-[13px] text-[var(--text-primary)]">
                     {installCmd}
                   </div>
                   <div className="flex justify-end">
                     <button
-                      onClick={() => {
-                        navigator.clipboard.writeText(installCmd);
+                      onClick={async () => {
+                        try { await navigator.clipboard.writeText(installCmd); }
+                        catch { setError('Не удалось скопировать. Выделите команду вручную.'); return; }
                         setCopied(true);
                         setTimeout(() => setCopied(false), 2000);
                       }}
-                      className="flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#22C55E] px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+                      className="flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-2 text-sm font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-hover)]"
                     >
-                      {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
                       {copied ? 'Скопировано' : 'Копировать установщик'}
                     </button>
                   </div>
                   <div>
-                    <div className="mb-1 text-xs text-slate-400">Или ручной запуск бинарника:</div>
-                    <div className="break-all rounded-lg border border-slate-700 bg-[#0F172A] p-2.5 font-mono text-[11px] text-slate-300">
+                    <div className="mb-1 text-[13px] text-[var(--text-secondary)]">Или ручной запуск бинарника:</div>
+                    <div className="break-all rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] p-2.5 font-mono text-[13px] text-[var(--text-secondary)]">
                       {agentCmd}
                     </div>
                   </div>
-                  <p className="text-xs text-slate-400">
-                    Примечание: в <code className="text-slate-300">-s</code> указан адрес центрального сервера. Если
-                    панель открыта через <code className="text-slate-300">localhost</code>, замените его на внешний IP
-                    или домен центрального сервера.
+                  <p className="text-[13px] text-[var(--text-muted)]">
+                    В <code className="text-[var(--text-secondary)]">-s</code> указан адрес центрального сервера. Если
+                    панель открыта через <code className="text-[var(--text-secondary)]">localhost</code>, замените его на
+                    внешний IP или домен центрального сервера.
                   </p>
                   <div className="flex justify-end">
                     <button
                       onClick={() => setShowAdd(false)}
-                      className="cursor-pointer rounded-lg border border-slate-600 px-4 py-2 text-sm text-slate-200 hover:bg-slate-800"
+                      className="cursor-pointer rounded-lg border border-[var(--border-strong)] px-4 py-2 text-sm text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
                     >
                       Готово
                     </button>
@@ -394,8 +393,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               );
             })()}
           </div>
-        </div>
+
+        </Dialog>
       )}
     </div>
   );
-};
+}

@@ -3,9 +3,11 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,22 +23,24 @@ import (
 )
 
 type Server struct {
-	pool      *pgxpool.Pool
-	hub       *ws.AgentHub
-	clients   *ws.ClientHub
-	gateway   *workers.GatewayConfig
-	monitor   *workers.MonitorWorker
-	jwtSecret string
+	confirmations confirmations
+	pool          *pgxpool.Pool
+	hub           *ws.AgentHub
+	clients       *ws.ClientHub
+	gateway       *workers.GatewayConfig
+	monitor       *workers.MonitorWorker
+	jwtSecret     string
+	demo          bool
 }
 
-func NewServer(pool *pgxpool.Pool, hub *ws.AgentHub, clients *ws.ClientHub, gateway *workers.GatewayConfig, monitor *workers.MonitorWorker, jwtSecret string) *Server {
+func NewServer(pool *pgxpool.Pool, hub *ws.AgentHub, clients *ws.ClientHub, gateway *workers.GatewayConfig, monitor *workers.MonitorWorker, jwtSecret string, demo bool) *Server {
 	return &Server{
 		pool:      pool,
 		hub:       hub,
 		clients:   clients,
 		gateway:   gateway,
 		monitor:   monitor,
-		jwtSecret: jwtSecret,
+		jwtSecret: jwtSecret, demo: demo,
 	}
 }
 
@@ -51,10 +55,13 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 }
 
 func (s *Server) audit(ctx context.Context, userID *int, username, action string, serverID *int, targetName, details, result, ip string) {
-	_, _ = s.pool.Exec(ctx, `
+	_, err := s.pool.Exec(context.WithoutCancel(ctx), `
 		INSERT INTO audit_logs (user_id, username, action, target_server_id, target_name, details, result, ip_address)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 	`, userID, username, action, serverID, targetName, details, result, ip)
+	if err != nil {
+		log.Printf("[audit] failed to write %s: %v", action, err)
+	}
 }
 
 func randHex(n int) string {
@@ -85,7 +92,7 @@ func (s *Server) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	`, req.Username).Scan(&id, &pwHash, &roleName, &active)
 
 	ip := auth.ClientIP(r)
-	if err != nil || !active || !auth.CheckPassword(pwHash, req.Password) {
+	if err != nil || !active || (!s.demo && db.IsDemoLogin(req.Username, req.Password)) || !auth.CheckPassword(pwHash, req.Password) {
 		s.audit(r.Context(), nil, req.Username, "auth_login_failed", nil, "", "неверный логин или пароль", "denied", ip)
 		writeErr(w, http.StatusUnauthorized, "неверный логин или пароль")
 		return
@@ -96,7 +103,22 @@ func (s *Server) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "token generation failed")
 		return
 	}
-	_, _ = s.pool.Exec(r.Context(), `UPDATE users SET last_login_at = NOW() WHERE id = $1`, id)
+	claims, err := auth.ParseToken(s.jwtSecret, tok)
+	if err != nil {
+		writeErr(w, 500, "session error")
+		return
+	}
+	tag, err := s.pool.Exec(r.Context(), `WITH expired AS (DELETE FROM user_sessions WHERE expires_at<=now()),
+		login AS (UPDATE users SET last_login_at=now() WHERE id=$1 AND is_active AND role_id=(SELECT id FROM roles WHERE name=$2) RETURNING id)
+		INSERT INTO user_sessions(id,user_id,expires_at) SELECT $3,id,$4 FROM login`, id, roleName, claims.ID, claims.ExpiresAt.Time)
+	if err != nil {
+		writeErr(w, 500, "session error")
+		return
+	}
+	if tag.RowsAffected() != 1 {
+		writeErr(w, 401, "Состояние учётной записи изменилось")
+		return
+	}
 	s.audit(r.Context(), &id, req.Username, "auth_login", nil, "", "успешный вход в систему", "success", ip)
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -120,6 +142,11 @@ func (s *Server) HandleMe(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
+	if _, err := s.pool.Exec(r.Context(), `DELETE FROM user_sessions WHERE id=$1 AND user_id=$2`, u.ID, u.UserID); err != nil {
+		writeErr(w, 500, "session error")
+		return
+	}
+	s.clients.Revoke(u.UserID, u.ID)
 	s.audit(r.Context(), &u.UserID, u.Username, "auth_logout", nil, "", "выход из системы", "success", auth.ClientIP(r))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -129,7 +156,8 @@ func (s *Server) HandleLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) HandleListServers(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT s.id, s.name, s.hostname, s.ip_address, s.os_name, s.os_version, s.uptime_sec, s.status,
-		       a.agent_uid, a.version, a.cpu_cores, a.mem_total_mb, a.is_connected, a.last_seen_at
+		       COALESCE(a.agent_uid,''), COALESCE(a.version,''), COALESCE(a.cpu_cores,0),
+		       COALESCE(a.mem_total_mb,0), COALESCE(a.is_connected,false), a.last_seen_at
 		FROM servers s
 		LEFT JOIN agents a ON a.server_id = s.id
 		ORDER BY s.id ASC
@@ -149,7 +177,8 @@ func (s *Server) HandleListServers(w http.ResponseWriter, r *http.Request) {
 		var lastSeen *time.Time
 		if err := rows.Scan(&id, &name, &host, &ip, &osName, &osVer, &uptime, &status,
 			&agentUID, &agentVer, &cpuCores, &memTotal, &connected, &lastSeen); err != nil {
-			continue
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
 		}
 		item := map[string]any{
 			"id":           id,
@@ -167,10 +196,16 @@ func (s *Server) HandleListServers(w http.ResponseWriter, r *http.Request) {
 			"is_connected": connected,
 			"last_seen_at": lastSeen,
 		}
-		if latest, ok := s.hub.LatestTelemetry(id); ok {
-			item["latest"] = latest
+		if connected {
+			if latest, ok := s.hub.LatestTelemetry(id); ok {
+				item["latest"] = latest
+			}
 		}
 		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	if out == nil {
 		out = []map[string]any{}
@@ -275,95 +310,6 @@ func (s *Server) HandleDeleteServer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) HandleServerMetrics(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(r.PathValue("id"))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid server id")
-		return
-	}
-	limit := 60
-	if l, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && l > 0 && l <= 500 {
-		limit = l
-	}
-
-	intervalSQL := ""
-	switch r.URL.Query().Get("period") {
-	case "15m":
-		intervalSQL = " AND recorded_at >= NOW() - INTERVAL '15 minutes'"
-		if r.URL.Query().Get("limit") == "" {
-			limit = 300
-		}
-	case "1h":
-		intervalSQL = " AND recorded_at >= NOW() - INTERVAL '1 hour'"
-		if r.URL.Query().Get("limit") == "" {
-			limit = 400
-		}
-	case "6h":
-		intervalSQL = " AND recorded_at >= NOW() - INTERVAL '6 hours'"
-		if r.URL.Query().Get("limit") == "" {
-			limit = 500
-		}
-	case "24h":
-		intervalSQL = " AND recorded_at >= NOW() - INTERVAL '24 hours'"
-		if r.URL.Query().Get("limit") == "" {
-			limit = 500
-		}
-	}
-
-	rows, err := s.pool.Query(r.Context(), `
-		SELECT cpu_percent, load_avg_1, mem_used_mb, mem_total_mb, mem_percent,
-		       swap_used_mb, swap_total_mb, disk_used_gb, disk_total_gb, disk_percent,
-		       disk_read_mbps, disk_write_mbps, net_rx_mbps, net_tx_mbps, process_count, uptime_sec, recorded_at
-		FROM metrics
-		WHERE server_id = $1`+intervalSQL+`
-		ORDER BY recorded_at DESC
-		LIMIT $2
-	`, id, limit)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer rows.Close()
-
-	var items []map[string]any
-	for rows.Next() {
-		var cpu, l1, mu, mt, mp, su, st, du, dt, dp, dr, dw, rx, tx float64
-		var procs int
-		var up int64
-		var ts time.Time
-		if err := rows.Scan(&cpu, &l1, &mu, &mt, &mp, &su, &st, &du, &dt, &dp, &dr, &dw, &rx, &tx, &procs, &up, &ts); err != nil {
-			continue
-		}
-		items = append(items, map[string]any{
-			"cpu_percent":     cpu,
-			"load_avg_1":      l1,
-			"mem_used_mb":     mu,
-			"mem_total_mb":    mt,
-			"mem_percent":     mp,
-			"swap_used_mb":    su,
-			"swap_total_mb":   st,
-			"disk_used_gb":    du,
-			"disk_total_gb":   dt,
-			"disk_percent":    dp,
-			"disk_read_mbps":  dr,
-			"disk_write_mbps": dw,
-			"net_rx_mbps":     rx,
-			"net_tx_mbps":     tx,
-			"process_count":   procs,
-			"uptime_sec":      up,
-			"recorded_at":     ts,
-		})
-	}
-	// Reverse to chronological order for charts
-	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
-		items[i], items[j] = items[j], items[i]
-	}
-	if items == nil {
-		items = []map[string]any{}
-	}
-	writeJSON(w, http.StatusOK, items)
-}
-
 // --- Checks ---
 
 func (s *Server) HandleListChecks(w http.ResponseWriter, r *http.Request) {
@@ -424,6 +370,10 @@ func (s *Server) HandleCreateCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var cid int
+	if req.CheckType == "service" && !shared.ValidServiceName(req.Target) {
+		writeErr(w, 400, "Некорректное имя службы")
+		return
+	}
 	err = s.pool.QueryRow(r.Context(), `
 		INSERT INTO checks (server_id, check_type, target, port) VALUES ($1, $2, $3, $4) RETURNING id
 	`, id, req.CheckType, req.Target, req.Port).Scan(&cid)
@@ -431,6 +381,8 @@ func (s *Server) HandleCreateCheck(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	u := auth.UserFromContext(r.Context())
+	s.audit(r.Context(), &u.UserID, u.Username, "check_create", &id, "", fmt.Sprintf("%s · №%d", req.CheckType, cid), "success", auth.ClientIP(r))
 	writeJSON(w, http.StatusCreated, map[string]any{"id": cid})
 }
 
@@ -440,11 +392,15 @@ func (s *Server) HandleDeleteCheck(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid check id")
 		return
 	}
-	_, err = s.pool.Exec(r.Context(), `DELETE FROM checks WHERE id = $1`, id)
+	var serverID int
+	err = s.pool.QueryRow(r.Context(), `DELETE FROM checks WHERE id=$1 RETURNING server_id`, id).Scan(&serverID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.monitor.RemoveCheck(r.Context(), serverID, id)
+	u := auth.UserFromContext(r.Context())
+	s.audit(r.Context(), &u.UserID, u.Username, "check_delete", &serverID, "", fmt.Sprintf("№%d", id), "success", auth.ClientIP(r))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -455,35 +411,19 @@ func (s *Server) HandleRunChecks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.monitor.RunChecks(r.Context(), id)
+	u := auth.UserFromContext(r.Context())
+	s.audit(r.Context(), &u.UserID, u.Username, "checks_run", &id, "", "", "success", auth.ClientIP(r))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // --- Remote Command Execution ---
 
-var dangerousPatterns = []string{"rm ", "mkfs", "dd ", "shutdown", "reboot", "poweroff", "kill -9", "chmod 777 /", ":(){"}
-var operatorAllowedPrefixes = []string{"df", "free", "uptime", "ps", "top", "uname", "ls", "cat /proc", "systemctl status", "docker ps", "ip addr", "ss ", "netstat"}
-
-func isDangerousCommand(cmd string) bool {
-	low := strings.ToLower(cmd)
-	for _, p := range dangerousPatterns {
-		if strings.Contains(low, p) {
-			return true
-		}
-	}
-	return false
-}
-
-func isOperatorSafeCommand(cmd string) bool {
-	if strings.ContainsAny(cmd, ";&|`><\n\r") || strings.Contains(cmd, "$(") {
+func decodeAgentResponse(env shared.Envelope, kind shared.MessageType, dst any) bool {
+	if env.Type != kind || env.Payload == nil {
 		return false
 	}
-	trimmed := strings.TrimSpace(strings.ToLower(cmd))
-	for _, pref := range operatorAllowedPrefixes {
-		if strings.HasPrefix(trimmed, pref) {
-			return true
-		}
-	}
-	return false
+	data, err := json.Marshal(env.Payload)
+	return err == nil && json.Unmarshal(data, dst) == nil
 }
 
 func (s *Server) HandleExecCommand(w http.ResponseWriter, r *http.Request) {
@@ -495,8 +435,8 @@ func (s *Server) HandleExecCommand(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Command   string `json:"command"`
-		Confirmed bool   `json:"confirmed"`
+		Command      string `json:"command"`
+		Confirmation string `json:"confirmation"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Command) == "" {
 		writeErr(w, http.StatusBadRequest, "command is required")
@@ -506,36 +446,47 @@ func (s *Server) HandleExecCommand(w http.ResponseWriter, r *http.Request) {
 	var srvName string
 	_ = s.pool.QueryRow(r.Context(), `SELECT name FROM servers WHERE id = $1`, id).Scan(&srvName)
 
-	// Operator role restriction per Table 1.1
-	if u.Role == "Operator" && !isOperatorSafeCommand(req.Command) {
-		s.audit(r.Context(), &u.UserID, u.Username, "exec_command", &id, srvName, req.Command, "denied", auth.ClientIP(r))
-		writeErr(w, http.StatusForbidden, "роли Operator разрешены только безопасные диагностические команды (df, free, uptime, ps, systemctl status, docker ps)")
-		return
+	diagnostic := shared.Diagnostic(req.Command)
+	details := "Команда администратора"
+	if diagnostic != nil {
+		details = strings.Join(diagnostic, " ")
 	}
-
-	if isDangerousCommand(req.Command) && !req.Confirmed {
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"requires_confirmation": true,
-			"error":                 "Обнаружена потенциально опасная команда. Требуется подтверждение.",
-		})
-		return
+	if diagnostic == nil {
+		if u.Role != "Administrator" {
+			s.audit(r.Context(), &u.UserID, u.Username, "exec_command", &id, srvName, "Недопустимая команда", "denied", auth.ClientIP(r))
+			writeErr(w, 403, "Оператору доступны только диагностические команды")
+			return
+		}
+		if !s.confirmations.check(w, r, id, "exec:"+req.Command, req.Confirmation) {
+			return
+		}
 	}
 
 	resp, err := s.hub.SendRequest(r.Context(), id, shared.Envelope{
 		Type: shared.MsgExecCommand,
 		Payload: shared.ExecCommandRequest{
-			Command:    req.Command,
+			Command: req.Command, Role: u.Role, Confirmed: diagnostic == nil,
 			TimeoutSec: 30,
 		},
 	}, 35*time.Second)
 	if err != nil {
-		s.audit(r.Context(), &u.UserID, u.Username, "exec_command", &id, srvName, req.Command, "error", auth.ClientIP(r))
-		writeErr(w, http.StatusBadGateway, err.Error())
+		s.audit(r.Context(), &u.UserID, u.Username, "exec_command", &id, srvName, details, "error", auth.ClientIP(r))
+		writeErr(w, 502, err.Error())
 		return
 	}
-
-	s.audit(r.Context(), &u.UserID, u.Username, "exec_command", &id, srvName, req.Command, "success", auth.ClientIP(r))
-	writeJSON(w, http.StatusOK, resp.Payload)
+	var result shared.ExecCommandResult
+	if !decodeAgentResponse(resp, shared.MsgCommandResult, &result) {
+		s.audit(r.Context(), &u.UserID, u.Username, "exec_command", &id, srvName, details, "error", auth.ClientIP(r))
+		writeErr(w, 502, "Некорректный ответ агента")
+		return
+	}
+	status := "success"
+	if result.ExitCode != 0 || result.Error != "" {
+		status = "error"
+	}
+	details = fmt.Sprintf("%s · exit=%d · %d мс", details, result.ExitCode, result.DurationMs)
+	s.audit(r.Context(), &u.UserID, u.Username, "exec_command", &id, srvName, details, status, auth.ClientIP(r))
+	writeJSON(w, 200, result)
 }
 
 // --- File Manager ---
@@ -556,21 +507,36 @@ func (s *Server) HandleFileOp(w http.ResponseWriter, r *http.Request) {
 	var srvName string
 	_ = s.pool.QueryRow(r.Context(), `SELECT name FROM servers WHERE id = $1`, id).Scan(&srvName)
 
-	resp, err := s.hub.SendRequest(r.Context(), id, shared.Envelope{
-		Type:    shared.MsgFileOp,
-		Payload: req,
-	}, 20*time.Second)
-	if err != nil {
-		if req.Op != "list" {
-			s.audit(r.Context(), &u.UserID, u.Username, "file_"+req.Op, &id, srvName, req.Path, "error", auth.ClientIP(r))
-		}
-		writeErr(w, http.StatusBadGateway, err.Error())
+	action := "file_" + req.Op
+	switch req.Op {
+	case "read", "list", "mkdir", "write", "delete", "rename":
+	default:
+		action = "file_invalid"
+	}
+	if action == "file_invalid" || !shared.FilePathAllowed(req.Path) || (req.Path == "." && req.Op != "list") || (req.Op == "rename" && (!shared.FilePathAllowed(req.NewPath) || req.NewPath == ".")) {
+		s.audit(r.Context(), &u.UserID, u.Username, action, &id, srvName, "Недопустимый путь или операция", "denied", auth.ClientIP(r))
+		writeErr(w, 400, "Укажите относительный путь в каталоге агента")
 		return
 	}
-	if req.Op != "list" {
-		s.audit(r.Context(), &u.UserID, u.Username, "file_"+req.Op, &id, srvName, req.Path, "success", auth.ClientIP(r))
+	resp, err := s.hub.SendRequest(r.Context(), id, shared.Envelope{Type: shared.MsgFileOp, Payload: req}, 20*time.Second)
+	var result shared.FileOpResult
+	valid := err == nil && decodeAgentResponse(resp, shared.MsgFileResult, &result)
+	status := "success"
+	if !valid || !result.OK || result.Error != "" {
+		status = "error"
 	}
-	writeJSON(w, http.StatusOK, resp.Payload)
+	if req.Op != "list" || status != "success" {
+		s.audit(r.Context(), &u.UserID, u.Username, action, &id, srvName, req.Path, status, auth.ClientIP(r))
+	}
+	if !valid {
+		if err != nil {
+			writeErr(w, 502, err.Error())
+		} else {
+			writeErr(w, 502, "Некорректный ответ агента")
+		}
+		return
+	}
+	writeJSON(w, 200, result)
 }
 
 // --- Agent-to-Agent File Transfer ---
@@ -578,13 +544,17 @@ func (s *Server) HandleFileOp(w http.ResponseWriter, r *http.Request) {
 func (s *Server) HandleListTransfers(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT ft.id, ft.source_server_id, s1.name, ft.target_server_id, s2.name,
-		       ft.source_path, ft.target_path, ft.file_size, ft.sha256, ft.mode,
-		       ft.status, ft.error_message, ft.created_at, ft.completed_at
+		       ft.source_path, ft.target_path, ft.entry_type, ft.replace_existing,
+		       ft.file_size, ft.bytes_transferred, ft.sha256, ft.mode,
+		       ft.status, ft.error_message, ft.rejection_reason,
+		       ft.initiated_by, COALESCE(u1.username, ''), COALESCE(u2.username, ''),
+		       ft.created_at, ft.completed_at, ft.approved_at
 		FROM file_transfers ft
 		JOIN servers s1 ON s1.id = ft.source_server_id
 		JOIN servers s2 ON s2.id = ft.target_server_id
-		ORDER BY ft.created_at DESC
-		LIMIT 50
+		LEFT JOIN users u1 ON u1.id = ft.initiated_by
+		LEFT JOIN users u2 ON u2.id = ft.approved_by
+		ORDER BY CASE WHEN ft.status = 'awaiting_approval' THEN 0 ELSE 1 END, ft.created_at DESC LIMIT 50
 	`)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -592,14 +562,23 @@ func (s *Server) HandleListTransfers(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	var out []map[string]any
+	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var tid, fileSize int64
+		var tid, fileSize, bytesTransferred int64
 		var srcID, dstID int
-		var srcName, dstName, srcPath, dstPath, sha, mode, status, errMsg string
+		var initiatedBy *int
+		var replaceExisting bool
+		var srcName, dstName, srcPath, dstPath, entryType, sha, mode, status, errMsg, rejReason, reqBy, appBy string
 		var createdAt time.Time
-		var completedAt *time.Time
-		if err := rows.Scan(&tid, &srcID, &srcName, &dstID, &dstName, &srcPath, &dstPath, &fileSize, &sha, &mode, &status, &errMsg, &createdAt, &completedAt); err != nil {
+		var completedAt, approvedAt *time.Time
+		if err := rows.Scan(
+			&tid, &srcID, &srcName, &dstID, &dstName,
+			&srcPath, &dstPath, &entryType, &replaceExisting,
+			&fileSize, &bytesTransferred, &sha, &mode,
+			&status, &errMsg, &rejReason,
+			&initiatedBy, &reqBy, &appBy,
+			&createdAt, &completedAt, &approvedAt,
+		); err != nil {
 			continue
 		}
 		out = append(out, map[string]any{
@@ -610,19 +589,131 @@ func (s *Server) HandleListTransfers(w http.ResponseWriter, r *http.Request) {
 			"target_server_name": dstName,
 			"source_path":        srcPath,
 			"target_path":        dstPath,
+			"entry_type":         entryType,
+			"replace_existing":   replaceExisting,
 			"file_size":          fileSize,
+			"bytes_transferred":  bytesTransferred,
 			"sha256":             sha,
 			"mode":               mode,
 			"status":             status,
 			"error_message":      errMsg,
+			"rejection_reason":   rejReason,
+			"initiated_by":       initiatedBy,
+			"requested_by_name":  reqBy,
+			"approved_by_name":   appBy,
 			"created_at":         createdAt,
 			"completed_at":       completedAt,
+			"approved_at":        approvedAt,
 		})
 	}
-	if out == nil {
-		out = []map[string]any{}
-	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) HandleCancelTransfer(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid transfer id")
+		return
+	}
+	var srcID, dstID int
+	var prevStatus string
+	var initiatedBy *int
+	err = s.pool.QueryRow(r.Context(), `
+		SELECT source_server_id, target_server_id, status, initiated_by
+		FROM file_transfers WHERE id=$1
+	`, id).Scan(&srcID, &dstID, &prevStatus, &initiatedBy)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "Передача не найдена")
+		return
+	}
+	isOwner := initiatedBy != nil && *initiatedBy == u.UserID
+	if u.Role != "Administrator" && !isOwner {
+		writeErr(w, http.StatusForbidden, "Недостаточно прав для отмены этой передачи")
+		return
+	}
+	tag, err := s.pool.Exec(r.Context(), `
+		UPDATE file_transfers
+		SET status='failed', error_message='Отменено пользователем', completed_at=now()
+		WHERE id=$1 AND status IN ('awaiting_approval','pending','transferring')
+	`, id)
+	if err != nil || tag.RowsAffected() == 0 {
+		writeErr(w, http.StatusConflict, "Передача уже завершена")
+		return
+	}
+	if prevStatus != "awaiting_approval" {
+		env := shared.Envelope{Type: shared.MsgP2PCancel, Payload: shared.P2PCancelRequest{TransferID: id}}
+		_ = s.hub.SendOneWay(srcID, env)
+		_ = s.hub.SendOneWay(dstID, env)
+	}
+	s.audit(r.Context(), &u.UserID, u.Username, "p2p_cancel", &srcID, "", fmt.Sprintf("№%d", id), "success", auth.ClientIP(r))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) dispatchTransfer(w http.ResponseWriter, r *http.Request, transferID int64, srcID, dstID int, srcPath, dstPath string, allowAny, replace bool, confirmation string, deleteOnExists bool) bool {
+	if !s.demo && (!s.hub.SupportsP2PDir(srcID) || !s.hub.SupportsP2PDir(dstID)) {
+		msg := "Обновите оба агента до версии 1.3 для передачи файлов и директорий"
+		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status='failed', error_message=$2, completed_at=now() WHERE id=$1 AND status IN ('pending','awaiting_approval')`, transferID, msg)
+		writeErr(w, http.StatusBadGateway, msg)
+		return false
+	}
+	operation := fmt.Sprintf("p2p:%d:%q:%q", srcID, srcPath, dstPath)
+	if replace && !s.confirmations.check(w, r, dstID, operation, confirmation) {
+		return false
+	}
+	sessionToken := randHex(24)
+	listenResp, err := s.hub.SendRequest(r.Context(), dstID, shared.Envelope{
+		Type: shared.MsgP2PListen,
+		Payload: shared.P2PListenRequest{
+			TransferID:   transferID,
+			TargetPath:   dstPath,
+			Replace:      replace,
+			AllowAnyPath: allowAny,
+			Token:        sessionToken,
+		},
+	}, 10*time.Second)
+	if err != nil {
+		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status='failed', error_message=$2, completed_at=now() WHERE id=$1`, transferID, err.Error())
+		writeErr(w, http.StatusBadGateway, "target agent unreachable: "+err.Error())
+		return false
+	}
+	var ready shared.P2PListenReady
+	if !decodeAgentResponse(listenResp, shared.MsgP2PListenReady, &ready) || ready.TransferID != transferID {
+		ready.Error = "Некорректный ответ приёмника"
+	}
+	if ready.Exists && !replace {
+		if deleteOnExists {
+			_, _ = s.pool.Exec(r.Context(), `DELETE FROM file_transfers WHERE id=$1 AND status='pending'`, transferID)
+		}
+		s.confirmations.check(w, r, dstID, operation, "")
+		return false
+	}
+	if ready.Error != "" {
+		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status='failed', error_message=$2, completed_at=now() WHERE id=$1`, transferID, ready.Error)
+		writeErr(w, http.StatusBadGateway, ready.Error)
+		return false
+	}
+	if err := s.hub.SendOneWay(srcID, shared.Envelope{
+		Type: shared.MsgP2PSend,
+		Payload: shared.P2PSendRequest{
+			TransferID:   transferID,
+			SourcePath:   srcPath,
+			TargetAddr:   ready.ListenAddr,
+			AllowAnyPath: allowAny,
+			Token:        sessionToken,
+			CertSHA256:   ready.CertSHA256,
+		},
+	}); err != nil {
+		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status='failed', error_message=$2, completed_at=now() WHERE id=$1`, transferID, err.Error())
+		writeErr(w, http.StatusBadGateway, "source agent unreachable: "+err.Error())
+		return false
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"transfer_id": transferID,
+		"status":      "transferring",
+		"target_addr": ready.ListenAddr,
+	})
+	return true
 }
 
 func (s *Server) HandleStartTransfer(w http.ResponseWriter, r *http.Request) {
@@ -632,98 +723,192 @@ func (s *Server) HandleStartTransfer(w http.ResponseWriter, r *http.Request) {
 		TargetServerID int    `json:"target_server_id"`
 		SourcePath     string `json:"source_path"`
 		TargetPath     string `json:"target_path"`
+		Replace        bool   `json:"replace"`
+		Confirmation   string `json:"confirmation"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SourcePath == "" || req.TargetPath == "" {
 		writeErr(w, http.StatusBadRequest, "invalid transfer request")
 		return
 	}
+	srcPath := strings.TrimSpace(req.SourcePath)
+	dstPath := strings.TrimSpace(req.TargetPath)
+	if !shared.P2PPathAllowed(srcPath, true) || !shared.P2PPathAllowed(dstPath, true) ||
+		req.SourceServerID == req.TargetServerID || req.SourceServerID <= 0 || req.TargetServerID <= 0 {
+		s.audit(r.Context(), &u.UserID, u.Username, "p2p_transfer", nil, "", "Недопустимый путь или совпадение узлов", "denied", auth.ClientIP(r))
+		writeErr(w, 400, "Выберите разные серверы и укажите допустимые пути (корневые разделы и /proc, /sys, /dev запрещены)")
+		return
+	}
 
+	if u.Role != "Administrator" {
+		var transferID int64
+		err := s.pool.QueryRow(r.Context(), `
+			INSERT INTO file_transfers (source_server_id, target_server_id, source_path, target_path, replace_existing, mode, status, initiated_by)
+			VALUES ($1, $2, $3, $4, $5, 'agent_to_agent', 'awaiting_approval', $6)
+			RETURNING id
+		`, req.SourceServerID, req.TargetServerID, srcPath, dstPath, req.Replace, u.UserID).Scan(&transferID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.audit(r.Context(), &u.UserID, u.Username, "p2p_request", &req.SourceServerID, "",
+			fmt.Sprintf("№%d · %s → сервер %d · %s", transferID, srcPath, req.TargetServerID, dstPath), "started", auth.ClientIP(r))
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"transfer_id": transferID,
+			"status":      "awaiting_approval",
+		})
+		return
+	}
+
+	replace := req.Replace || req.Confirmation != ""
 	var transferID int64
 	err := s.pool.QueryRow(r.Context(), `
-		INSERT INTO file_transfers (source_server_id, target_server_id, source_path, target_path, mode, status, initiated_by)
-		VALUES ($1, $2, $3, $4, 'agent_to_agent', 'pending', $5)
+		INSERT INTO file_transfers (source_server_id, target_server_id, source_path, target_path, replace_existing, mode, status, initiated_by, approved_by, approved_at)
+		VALUES ($1, $2, $3, $4, $5, 'agent_to_agent', 'pending', $6, $6, now())
 		RETURNING id
-	`, req.SourceServerID, req.TargetServerID, req.SourcePath, req.TargetPath, u.UserID).Scan(&transferID)
+	`, req.SourceServerID, req.TargetServerID, srcPath, dstPath, replace, u.UserID).Scan(&transferID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-
-	sessionToken := randHex(24)
-
-	// Step 1: Instruct target agent to open TLS listener
-	listenResp, err := s.hub.SendRequest(r.Context(), req.TargetServerID, shared.Envelope{
-		Type: shared.MsgP2PListen,
-		Payload: shared.P2PListenRequest{
-			TransferID: transferID,
-			TargetPath: req.TargetPath,
-			Token:      sessionToken,
-		},
-	}, 10*time.Second)
-	if err != nil {
-		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status = 'failed', error_message = $2 WHERE id = $1`, transferID, err.Error())
-		writeErr(w, http.StatusBadGateway, "target agent unreachable: "+err.Error())
+	if !s.dispatchTransfer(w, r, transferID, req.SourceServerID, req.TargetServerID, srcPath, dstPath, true, replace, req.Confirmation, true) {
 		return
 	}
-
-	b, _ := json.Marshal(listenResp.Payload)
-	var ready shared.P2PListenReady
-	_ = json.Unmarshal(b, &ready)
-	if ready.Error != "" {
-		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status = 'failed', error_message = $2 WHERE id = $1`, transferID, ready.Error)
-		writeErr(w, http.StatusBadGateway, ready.Error)
-		return
-	}
-
-	// Step 2: Instruct source agent to stream directly to target agent via TLS
-	if err := s.hub.SendOneWay(req.SourceServerID, shared.Envelope{
-		Type: shared.MsgP2PSend,
-		Payload: shared.P2PSendRequest{
-			TransferID: transferID,
-			SourcePath: req.SourcePath,
-			TargetAddr: ready.ListenAddr,
-			Token:      sessionToken,
-			CertSHA256: ready.CertSHA256,
-		},
-	}); err != nil {
-		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status = 'failed', error_message = $2 WHERE id = $1`, transferID, err.Error())
-		writeErr(w, http.StatusBadGateway, "source agent unreachable: "+err.Error())
-		return
-	}
-
 	s.audit(r.Context(), &u.UserID, u.Username, "p2p_transfer", &req.SourceServerID, "",
-		fmt.Sprintf("%s -> server %d:%s", req.SourcePath, req.TargetServerID, req.TargetPath), "success", auth.ClientIP(r))
+		fmt.Sprintf("№%d · %s → сервер %d · %s", transferID, srcPath, req.TargetServerID, dstPath), "started", auth.ClientIP(r))
+}
 
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"transfer_id": transferID,
-		"status":      "transferring",
-		"target_addr": ready.ListenAddr,
-	})
+func (s *Server) HandleApproveTransfer(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid transfer id")
+		return
+	}
+	var req struct {
+		Replace      *bool  `json:"replace"`
+		Confirmation string `json:"confirmation"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	var srcID, dstID int
+	var srcPath, dstPath, status string
+	var storedReplace bool
+	err = s.pool.QueryRow(r.Context(), `
+		SELECT source_server_id, target_server_id, source_path, target_path, replace_existing, status
+		FROM file_transfers WHERE id=$1
+	`, id).Scan(&srcID, &dstID, &srcPath, &dstPath, &storedReplace, &status)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "Запрос не найден")
+		return
+	}
+	if status != "awaiting_approval" {
+		writeErr(w, http.StatusConflict, "Запрос уже обработан")
+		return
+	}
+	replace := storedReplace || req.Confirmation != ""
+	if req.Replace != nil {
+		replace = *req.Replace || req.Confirmation != ""
+	}
+	// Mark approved only when dispatching actually proceeds past confirmation.
+	operation := fmt.Sprintf("p2p:%d:%q:%q", srcID, srcPath, dstPath)
+	if replace && !s.confirmations.check(w, r, dstID, operation, req.Confirmation) {
+		return
+	}
+	tag, err := s.pool.Exec(r.Context(), `
+		UPDATE file_transfers
+		SET status='pending', replace_existing=$2, approved_by=$3, approved_at=now()
+		WHERE id=$1 AND status='awaiting_approval'
+	`, id, replace, u.UserID)
+	if err != nil || tag.RowsAffected() == 0 {
+		writeErr(w, http.StatusConflict, "Запрос уже обработан")
+		return
+	}
+	// Confirmation already validated above when replace=true.
+	if !s.dispatchTransfer(w, r, id, srcID, dstID, srcPath, dstPath, true, replace, "", false) {
+		// If receiver reported Exists and asked for confirmation, return transfer to awaiting_approval.
+		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status='awaiting_approval', approved_by=NULL, approved_at=NULL WHERE id=$1 AND status='pending'`, id)
+		return
+	}
+	s.audit(r.Context(), &u.UserID, u.Username, "p2p_approve", &srcID, "",
+		fmt.Sprintf("№%d · %s → сервер %d · %s", id, srcPath, dstID, dstPath), "success", auth.ClientIP(r))
+}
+
+func (s *Server) HandleRejectTransfer(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid transfer id")
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	reason := strings.TrimSpace(req.Reason)
+	if len(reason) > 300 {
+		reason = reason[:300]
+	}
+	var srcID int
+	err = s.pool.QueryRow(r.Context(), `
+		UPDATE file_transfers
+		SET status='rejected', rejected_by=$2, rejection_reason=$3, completed_at=now()
+		WHERE id=$1 AND status='awaiting_approval'
+		RETURNING source_server_id
+	`, id, u.UserID, reason).Scan(&srcID)
+	if err != nil {
+		writeErr(w, http.StatusConflict, "Запрос уже обработан или не найден")
+		return
+	}
+	s.audit(r.Context(), &u.UserID, u.Username, "p2p_reject", &srcID, "",
+		fmt.Sprintf("№%d · %s", id, reason), "denied", auth.ClientIP(r))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // --- Alerts & Gateway ---
 
 func (s *Server) HandleListAlerts(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, err := strconv.Atoi(q.Get("page"))
+	if q.Has("page") && (err != nil || page < 1 || page > 10000000) {
+		writeErr(w, 400, "invalid page")
+		return
+	}
+	if page == 0 {
+		page = 1
+	}
+	limit := 100
+	order := "ORDER BY a.created_at DESC,a.id DESC"
+	if q.Get("active") == "1" {
+		order = "WHERE a.status='active' ORDER BY CASE a.severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END,a.created_at DESC,a.id DESC"
+	}
+	if q.Has("page") {
+		limit = 25
+	}
+	if q.Get("summary") == "1" {
+		limit = 5
+		page = 1
+	}
 	rows, err := s.pool.Query(r.Context(), `
-		SELECT a.id, a.server_id, s.name, a.severity, a.rule_name, a.message, a.metric_value, a.threshold_value, a.status, a.created_at
-		FROM alerts a JOIN servers s ON s.id = a.server_id
-		ORDER BY a.created_at DESC LIMIT 100
-	`)
+  SELECT a.id,a.server_id,s.name,a.severity,a.rule_name,a.message,a.metric_value,a.threshold_value,a.status,a.created_at,
+         count(*) OVER(),(SELECT count(*) FROM alert_events e WHERE e.alert_id=a.id)
+  FROM alerts a JOIN servers s ON s.id=a.server_id `+order+" LIMIT $1 OFFSET $2", limit, (page-1)*limit)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer rows.Close()
 
+	var total int64
 	var out []map[string]any
 	for rows.Next() {
-		var id int64
+		var id, events int64
 		var sid int
 		var sname, sev, rule, msg, status string
 		var val, thresh float64
 		var created time.Time
-		if err := rows.Scan(&id, &sid, &sname, &sev, &rule, &msg, &val, &thresh, &status, &created); err != nil {
-			continue
+		if err := rows.Scan(&id, &sid, &sname, &sev, &rule, &msg, &val, &thresh, &status, &created, &total, &events); err != nil {
+			writeErr(w, 500, err.Error())
+			return
 		}
 		out = append(out, map[string]any{
 			"id":              id,
@@ -731,6 +916,7 @@ func (s *Server) HandleListAlerts(w http.ResponseWriter, r *http.Request) {
 			"server_name":     sname,
 			"severity":        sev,
 			"rule_name":       rule,
+			"event_count":     events,
 			"message":         msg,
 			"metric_value":    val,
 			"threshold_value": thresh,
@@ -741,6 +927,14 @@ func (s *Server) HandleListAlerts(w http.ResponseWriter, r *http.Request) {
 	if out == nil {
 		out = []map[string]any{}
 	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if q.Has("page") || q.Get("summary") == "1" {
+		writeJSON(w, 200, map[string]any{"items": out, "total": total, "page": page, "page_size": limit})
+		return
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -750,36 +944,40 @@ func (s *Server) HandleAckAlert(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid alert id")
 		return
 	}
-	_, err = s.pool.Exec(r.Context(), `UPDATE alerts SET status = 'acknowledged', resolved_at = NOW() WHERE id = $1`, id)
+	err = s.acknowledge(r, &id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.clients.Broadcast(shared.Envelope{Type: shared.MsgLiveAlert, Payload: map[string]string{"status": "acknowledged"}})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) HandleAckAllAlerts(w http.ResponseWriter, r *http.Request) {
-	_, err := s.pool.Exec(r.Context(), `UPDATE alerts SET status = 'acknowledged', resolved_at = NOW() WHERE status = 'active'`)
+	err := s.acknowledge(r, nil)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.clients.Broadcast(shared.Envelope{Type: shared.MsgLiveAlert, Payload: map[string]string{"status": "acknowledged"}})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) HandleGetGateway(w http.ResponseWriter, r *http.Request) {
 	tgTok, tgChat, smtpHost, email := s.gateway.Get()
-	writeJSON(w, http.StatusOK, map[string]string{
-		"telegram_bot_token": tgTok,
-		"telegram_chat_id":   tgChat,
-		"smtp_host":          smtpHost,
-		"alert_email":        email,
+	w.Header().Set("Cache-Control", "private, no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"telegram_configured": tgTok != "",
+		"telegram_chat_id":    tgChat,
+		"smtp_host":           smtpHost,
+		"alert_email":         email,
 	})
 }
 
 func (s *Server) HandleUpdateGateway(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		TelegramBotToken string `json:"telegram_bot_token"`
+		ClearToken       bool   `json:"clear_token"`
 		TelegramChatID   string `json:"telegram_chat_id"`
 		SMTPHost         string `json:"smtp_host"`
 		AlertEmail       string `json:"alert_email"`
@@ -788,7 +986,22 @@ func (s *Server) HandleUpdateGateway(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid payload")
 		return
 	}
-	s.gateway.Update(req.TelegramBotToken, req.TelegramChatID, req.SMTPHost, req.AlertEmail)
+	if strings.ContainsAny(req.AlertEmail+req.SMTPHost+req.TelegramBotToken+req.TelegramChatID, "\r\n") {
+		writeErr(w, 400, "Некорректные настройки")
+		return
+	}
+	pool := s.pool
+	if s.demo {
+		pool = nil
+	}
+	u := auth.UserFromContext(r.Context())
+	err := s.gateway.Save(r.Context(), pool, s.jwtSecret, strings.TrimSpace(req.TelegramBotToken), req.TelegramChatID, req.SMTPHost, req.AlertEmail, req.ClearToken)
+	if err != nil {
+		s.audit(r.Context(), &u.UserID, u.Username, "gateway_update", nil, "", "", "error", auth.ClientIP(r))
+		writeErr(w, 500, "Не удалось сохранить настройки")
+		return
+	}
+	s.audit(r.Context(), &u.UserID, u.Username, "gateway_update", nil, "", "", "success", auth.ClientIP(r))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -899,16 +1112,19 @@ func (s *Server) HandleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tag, err := s.pool.Exec(r.Context(), `
-		UPDATE users
+		WITH updated AS (UPDATE users
 		SET role_id = (SELECT id FROM roles WHERE name = $2),
 		    is_active = $3
 		WHERE id = $1 AND EXISTS (SELECT 1 FROM roles WHERE name = $2)
+		RETURNING id), revoked AS (DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM updated))
+		SELECT id FROM updated
 	`, id, newRole, newActive)
 	if err != nil || tag.RowsAffected() == 0 {
 		writeErr(w, http.StatusBadRequest, "invalid role or update failed")
 		return
 	}
 
+	s.clients.Revoke(id, "")
 	s.audit(r.Context(), &u.UserID, u.Username, "user_role_update", nil, targetName,
 		fmt.Sprintf("role=%s active=%v", newRole, newActive), "success", auth.ClientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -919,38 +1135,181 @@ func (s *Server) HandleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func csvCell(v string) string {
+	if v != "" && strings.ContainsRune("=+-@\t\r", rune(v[0])) {
+		return "'" + v
+	}
+	return v
+}
+
+func parseAuditTime(raw string, endOfDay bool) (time.Time, bool) {
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse("2006-01-02", raw); err == nil {
+		if endOfDay {
+			return t.AddDate(0, 0, 1), true
+		}
+		return t, true
+	}
+	return time.Time{}, false
+}
+
 func (s *Server) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.pool.Query(r.Context(), `
-		SELECT id, username, action, target_name, details, result, ip_address, created_at
-		FROM audit_logs ORDER BY created_at DESC LIMIT 200
-	`)
+	q := r.URL.Query()
+	var conds []string
+	var args []any
+	add := func(sql string, val any) {
+		args = append(args, val)
+		conds = append(conds, fmt.Sprintf(sql, len(args)))
+	}
+	if search := strings.TrimSpace(q.Get("q")); search != "" {
+		like := "%" + search + "%"
+		args = append(args, like)
+		p := len(args)
+		conds = append(conds, fmt.Sprintf("(username ILIKE $%d OR action ILIKE $%d OR target_name ILIKE $%d OR details ILIKE $%d OR ip_address ILIKE $%d)", p, p, p, p, p))
+	}
+	if res := q.Get("result"); res != "" {
+		if res != "success" && res != "denied" && res != "error" && res != "started" {
+			writeErr(w, http.StatusBadRequest, "invalid result filter")
+			return
+		}
+		add("result = $%d", res)
+	}
+	if raw := q.Get("server_id"); raw != "" {
+		sid, err := strconv.Atoi(raw)
+		if err != nil || sid <= 0 {
+			writeErr(w, http.StatusBadRequest, "invalid server_id")
+			return
+		}
+		add("target_server_id = $%d", sid)
+	}
+	if raw := q.Get("alert_id"); raw != "" {
+		aid, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || aid <= 0 {
+			writeErr(w, http.StatusBadRequest, "invalid alert_id")
+			return
+		}
+		add("alert_id = $%d", aid)
+	}
+	if raw := q.Get("from"); raw != "" {
+		t, ok := parseAuditTime(raw, false)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "invalid from date")
+			return
+		}
+		add("created_at >= $%d", t)
+	}
+	if raw := q.Get("to"); raw != "" {
+		t, ok := parseAuditTime(raw, true)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "invalid to date")
+			return
+		}
+		add("created_at < $%d", t)
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = "WHERE " + strings.Join(conds, " AND ")
+	}
+	isCSV := q.Get("format") == "csv"
+	paged := q.Has("page") && !isCSV
+	page := 1
+	limit := 200
+	if isCSV {
+		limit = 5000
+	} else if paged {
+		p, err := strconv.Atoi(q.Get("page"))
+		if err != nil || p < 1 || p > 10000000 {
+			writeErr(w, http.StatusBadRequest, "invalid page")
+			return
+		}
+		page = p
+		limit = 50
+	}
+	args = append(args, limit, (page-1)*limit)
+	limitIdx, offsetIdx := len(args)-1, len(args)
+	rows, err := s.pool.Query(r.Context(), fmt.Sprintf(`
+		SELECT id, username, action, target_server_id, target_name, details, result, ip_address, alert_id, created_at, count(*) OVER()
+		FROM audit_logs %s ORDER BY created_at DESC, id DESC LIMIT $%d OFFSET $%d
+	`, where, limitIdx, offsetIdx), args...)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer rows.Close()
 
-	var out []map[string]any
+	if isCSV {
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="infrapulse-audit.csv"`)
+		w.Header().Set("Cache-Control", "private, no-store")
+		_, _ = w.Write([]byte("\xef\xbb\xbf"))
+		cw := csv.NewWriter(w)
+		_ = cw.Write([]string{"ID", "Время", "Пользователь", "Операция", "ID узла", "Узел / Объект", "ID инцидента", "Детали", "Результат", "IP-адрес"})
+		for rows.Next() {
+			var id, total int64
+			var sid *int
+			var aid *int64
+			var uname, action, tname, details, result, ip string
+			var created time.Time
+			if err := rows.Scan(&id, &uname, &action, &sid, &tname, &details, &result, &ip, &aid, &created, &total); err != nil {
+				continue
+			}
+			sidStr, aidStr := "", ""
+			if sid != nil {
+				sidStr = strconv.Itoa(*sid)
+			}
+			if aid != nil {
+				aidStr = strconv.FormatInt(*aid, 10)
+			}
+			_ = cw.Write([]string{
+				strconv.FormatInt(id, 10),
+				created.UTC().Format(time.RFC3339),
+				csvCell(uname),
+				csvCell(action),
+				sidStr,
+				csvCell(tname),
+				aidStr,
+				csvCell(details),
+				csvCell(result),
+				csvCell(ip),
+			})
+		}
+		cw.Flush()
+		return
+	}
+
+	var total int64
+	out := make([]map[string]any, 0)
 	for rows.Next() {
 		var id int64
+		var sid *int
+		var aid *int64
 		var uname, action, tname, details, result, ip string
 		var created time.Time
-		if err := rows.Scan(&id, &uname, &action, &tname, &details, &result, &ip, &created); err != nil {
+		if err := rows.Scan(&id, &uname, &action, &sid, &tname, &details, &result, &ip, &aid, &created, &total); err != nil {
 			continue
 		}
 		out = append(out, map[string]any{
-			"id":          id,
-			"username":    uname,
-			"action":      action,
-			"target_name": tname,
-			"details":     details,
-			"result":      result,
-			"ip_address":  ip,
-			"created_at":  created,
+			"id":               id,
+			"username":         uname,
+			"action":           action,
+			"target_server_id": sid,
+			"target_name":      tname,
+			"details":          details,
+			"result":           result,
+			"ip_address":       ip,
+			"alert_id":         aid,
+			"created_at":       created,
 		})
 	}
-	if out == nil {
-		out = []map[string]any{}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if paged {
+		writeJSON(w, http.StatusOK, map[string]any{"items": out, "total": total, "page": page, "page_size": limit})
+		return
 	}
 	writeJSON(w, http.StatusOK, out)
 }

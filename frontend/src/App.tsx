@@ -1,20 +1,12 @@
-import React, { useEffect, useState } from 'react';
-import {
-  LayoutDashboard,
-  Terminal,
-  FolderOpen,
-  ArrowRightLeft,
-  Bell,
-  Users,
-  ScrollText,
-  LogOut,
-  Server,
-  Radio,
-  Pause,
-  Play,
-} from 'lucide-react';
-import { AlertItem, AuthUser, ServerNode, TelemetryPayload } from './types';
+import { useEffect, useState } from 'react';
+import { Activity, LayoutDashboard, Terminal, FolderOpen, ArrowRightLeft, Bell, Users, ScrollText,
+  LogOut, Pause, Play, Menu, X, Radio, WifiOff, CircleAlert } from 'lucide-react';
+import { AuthUser, PublicConfig, roleLabels } from './types';
 import { apiFetch, getStoredToken, setStoredToken } from './api';
+import { useMonitoring } from './useMonitoring';
+import { useTheme, type Theme } from './theme';
+import { Dialog } from './components/Dialog';
+import { ThemeToggle } from './components/ThemeToggle';
 import { LoginView } from './components/LoginView';
 import { DashboardView } from './components/DashboardView';
 import { ServerDetailView } from './components/ServerDetailView';
@@ -25,245 +17,165 @@ import { AlertsView, AuditLogsView, UsersRBACView } from './components/AlertsUse
 
 type NavTab = 'dashboard' | 'detail' | 'terminal' | 'files' | 'p2p' | 'alerts' | 'users' | 'audit';
 
+
+const navigation = [
+  { id: 'dashboard', label: 'Обзор узлов', Icon: LayoutDashboard },
+  { id: 'terminal', label: 'Веб-консоль', Icon: Terminal },
+  { id: 'files', label: 'Файлы', Icon: FolderOpen },
+  { id: 'p2p', label: 'Передача файлов', Icon: ArrowRightLeft },
+  { id: 'alerts', label: 'Уведомления', Icon: Bell },
+  { id: 'users', label: 'Пользователи', Icon: Users },
+  { id: 'audit', label: 'Журнал аудита', Icon: ScrollText },
+] as const;
+
+function canVisit(role: AuthUser['role'], tab: NavTab) {
+  if (tab === 'dashboard' || tab === 'detail' || tab === 'alerts') return true;
+  if (tab === 'audit' || tab === 'users') return role === 'Administrator';
+  return role !== 'Viewer';
+}
+
 export function App() {
+  const [theme, setTheme] = useTheme();
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [checkingAuth, setCheckingAuth] = useState(true);
-  const [tab, setTab] = useState<NavTab>('dashboard');
-  const [servers, setServers] = useState<ServerNode[]>([]);
-  const [alerts, setAlerts] = useState<AlertItem[]>([]);
-  const [selectedServerId, setSelectedServerId] = useState<number | null>(null);
-  const [livePaused, setLivePaused] = useState(false);
-  const [wsConnected, setWsConnected] = useState(false);
+  const [config, setConfig] = useState<PublicConfig>({});
+  const [checking, setChecking] = useState(!!getStoredToken());
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
-    const tok = getStoredToken();
-    if (!tok) {
-      setCheckingAuth(false);
-      return;
+    const controller = new AbortController();
+    const options = { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) };
+    const expired = () => setUser(null);
+    window.addEventListener('session-expired', expired);
+    apiFetch<PublicConfig>('/api/config', options).then(setConfig).catch(() => {});
+    if (getStoredToken()) {
+      setChecking(true);
+      apiFetch<AuthUser>('/api/auth/me', options).then(setUser).catch(() => {
+        if (!controller.signal.aborted) setFailed(!!getStoredToken());
+      }).finally(() => { if (!controller.signal.aborted) setChecking(false); });
     }
-    apiFetch<AuthUser>('/api/auth/me')
-      .then(setUser)
-      .catch(() => setStoredToken(null))
-      .finally(() => setCheckingAuth(false));
-  }, []);
-
-  const loadData = async () => {
-    if (!user) return;
-    const [srvs, alrts] = await Promise.all([
-      apiFetch<ServerNode[]>('/api/servers'),
-      apiFetch<AlertItem[]>('/api/alerts'),
-    ]);
-    setServers(srvs);
-    setAlerts(alrts);
-  };
-
-  useEffect(() => {
-    if (!user) return;
-    loadData();
-  }, [user]);
-
-  useEffect(() => {
-    if (!user || livePaused) return;
-    const tok = getStoredToken();
-    if (!tok) return;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws/client?token=${encodeURIComponent(tok)}`;
-    const ws = new WebSocket(wsUrl);
-
-    ws.onopen = () => setWsConnected(true);
-    ws.onclose = () => setWsConnected(false);
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'live_telemetry') {
-          const t = msg.payload as TelemetryPayload;
-          setServers((prev) =>
-            prev.map((s) =>
-              s.id === t.server_id
-                ? {
-                    ...s,
-                    status: t.cpu_percent > 90 || t.mem_percent > 90 || t.disk_percent > 90 ? 'warning' : 'online',
-                    uptime_sec: t.uptime_sec,
-                    latest: t,
-                  }
-                : s
-            )
-          );
-        } else if (msg.type === 'server_status') {
-          const { server_id, status } = msg.payload;
-          setServers((prev) => prev.map((s) => (s.id === server_id ? { ...s, status } : s)));
-        } else if (msg.type === 'live_alert') {
-          loadData();
-        }
-      } catch {
-        // ignore malformed frame
-      }
+    return () => {
+      controller.abort();
+      window.removeEventListener('session-expired', expired);
     };
-    return () => ws.close();
-  }, [user, livePaused]);
+  }, [retry]);
 
-  if (checkingAuth) {
-    return (
-      <div className="flex min-h-dvh items-center justify-center bg-[#0F172A] text-sm text-slate-400">
-        Загрузка InfraPulse...
-      </div>
-    );
-  }
+  if (checking || failed) return (
+    <div className="grid min-h-dvh place-items-center">
+      {checking ? 'Загрузка InfraPulse…' : (
+        <div role="alert" className="space-y-3 text-center">
+          <p>Не удалось подключиться к серверу.</p>
+          <button className="soft-btn" onClick={() => { setFailed(false); setRetry(n => n+1); }}>Повторить</button>
+        </div>
+      )}
+    </div>
+  );
 
-  if (!user) {
-    return <LoginView onLogin={setUser} />;
-  }
+  if (!user) return <LoginView accounts={config.demo_accounts} onLogin={setUser} theme={theme} onThemeChange={setTheme} />;
 
-  const logout = async () => {
-    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+  return <Workspace key={user.id} user={user} port={config.port} theme={theme} setTheme={setTheme} logout={() => {
+    void apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     setStoredToken(null);
     setUser(null);
+  }} />;
+}
+
+// Unmount all session-specific state, sockets and requests on sign-out.
+function Workspace({ user, theme, setTheme, logout, port }: {
+  user: AuthUser; theme: Theme; setTheme: (theme: Theme) => void; logout: () => void; port?: number;
+}) {
+  const [selected, setSelected] = useState<NavTab>('dashboard');
+  const [menu, setMenu] = useState(false);
+  const [selectedServerId, setSelectedServerId] = useState<number | null>(null);
+  const live = useMonitoring(user.id);
+  const { paused, connection, summary, lastUpdate } = live;
+  const servers = live.servers ?? [];
+  const node = servers.find(s => s.id === selectedServerId);
+  const tab = canVisit(user.role, selected) && (selected !== 'detail' || node) ? selected : 'dashboard';
+  const page = navigation.find(item => item.id === (tab === 'detail' ? 'dashboard' : tab))!;
+  const connected = connection === 'open';
+  const status = paused ? 'Пауза' : connection === 'lost' ? 'Нет связи' : !connected ? 'Подключение…'
+    : lastUpdate ? lastUpdate.toLocaleTimeString('ru-RU') : 'В сети';
+
+  const navigate = (id: NavTab) => {
+    setMenu(false);
+    setSelected(id);
+    window.scrollTo(0, 0);
   };
-
-  const selectedServer = servers.find((s) => s.id === selectedServerId) ?? null;
-
-  const navItems: { id: NavTab; label: string; icon: React.ReactNode; roles: AuthUser['role'][] }[] = [
-    { id: 'dashboard', label: 'Обзор узлов', icon: <LayoutDashboard className="h-4 w-4" />, roles: ['Administrator', 'Operator', 'Viewer'] },
-    { id: 'terminal', label: 'Веб-консоль', icon: <Terminal className="h-4 w-4" />, roles: ['Administrator', 'Operator'] },
-    { id: 'files', label: 'Файлы', icon: <FolderOpen className="h-4 w-4" />, roles: ['Administrator', 'Operator'] },
-    { id: 'p2p', label: 'Agent-to-Agent', icon: <ArrowRightLeft className="h-4 w-4" />, roles: ['Administrator', 'Operator'] },
-    { id: 'alerts', label: 'Уведомления', icon: <Bell className="h-4 w-4" />, roles: ['Administrator', 'Operator', 'Viewer'] },
-    { id: 'users', label: 'Пользователи', icon: <Users className="h-4 w-4" />, roles: ['Administrator'] },
-    { id: 'audit', label: 'Журнал аудита', icon: <ScrollText className="h-4 w-4" />, roles: ['Administrator'] },
-  ];
-
   return (
-    <div className="flex min-h-dvh flex-col bg-[#0F172A] text-slate-100 md:flex-row">
-      {/* Sidebar */}
-      <aside className="flex w-full shrink-0 flex-col border-b border-slate-800 bg-[#141B2D] p-4 md:w-64 md:border-r md:border-b-0">
-        <div className="mb-6 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
-              <Server className="h-5 w-5" />
-            </div>
-            <div>
-              <div className="text-sm font-semibold tracking-tight">InfraPulse</div>
-              <div className="text-[11px] text-slate-400">Go + PostgreSQL</div>
-            </div>
+    <>
+      <header className="app-bar">
+        <div className="app-width bar-content">
+          <button className="icon-btn menu-trigger" onClick={() => setMenu(true)} aria-label="Открыть меню" aria-expanded={menu}>
+            <Menu />{!!summary?.total && <span className="notice-dot" />}
+          </button>
+          <button className="brand" aria-label="InfraPulse, на главную" onClick={() => navigate('dashboard')}>
+            <span className="brand-mark"><Activity /></span>InfraPulse
+          </button>
+          <div className="page-name">{page.label}</div>
+          <div className="stream-box" data-state={paused ? 'paused' : connection}>
+            {connected || paused ? <Radio /> : <WifiOff />}
+            {connected && !paused && lastUpdate && <span className="stream-label">Обновлено в</span>}
+            <span>{status}</span>
           </div>
-          <div className="flex items-center gap-2 md:hidden">
-            <div className="text-right">
-              <div className="text-xs font-medium text-slate-200">{user.username}</div>
-              <div className="text-[10px] text-emerald-400">{user.role}</div>
-            </div>
-            <button
-              onClick={logout}
-              title="Выйти"
-              className="cursor-pointer rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-red-400"
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
-          </div>
+          <button className="icon-btn" onClick={() => live.setPaused(!paused)}
+            aria-label={paused ? 'Возобновить поток' : 'Поставить поток на паузу'}
+            title={paused ? 'Возобновить поток' : 'Поставить поток на паузу'}>
+            {paused ? <Play /> : <Pause />}
+          </button>
+          <ThemeToggle theme={theme} onChange={setTheme} compact />
         </div>
-
-        <nav className="flex flex-1 flex-row gap-1 overflow-x-auto md:flex-col">
-          {navItems
-            .filter((item) => item.roles.includes(user.role))
-            .map((item) => {
-              const active = tab === item.id || (tab === 'detail' && item.id === 'dashboard');
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => setTab(item.id)}
-                  className={`flex shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition ${
-                    active
-                      ? 'bg-[#272F42] text-emerald-400'
-                      : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
-                  }`}
-                >
-                  {item.icon}
-                  <span>{item.label}</span>
+      </header>
+      {menu && (
+        <Dialog label="Главное меню" onClose={() => setMenu(false)} drawer>
+          <div className="flex h-full flex-col gap-5 p-4">
+            <div className="flex items-center justify-between">
+              <div className="brand"><span className="brand-mark"><Activity /></span>InfraPulse</div>
+              <button className="icon-btn" onClick={() => setMenu(false)} aria-label="Закрыть меню"><X /></button>
+            </div>
+            <nav aria-label="Основная навигация" className="space-y-1">
+              {navigation.filter(item => canVisit(user.role, item.id)).map(({id, Icon, label}) => (
+                <button key={id} onClick={() => navigate(id)} aria-current={page.id === id ? 'page' : undefined}>
+                  <Icon /> {label}
+                  {id === 'alerts' && !!summary?.total && <b className="ml-auto">{summary.total}</b>}
                 </button>
-              );
-            })}
-        </nav>
-
-        <div className="mt-4 hidden border-t border-slate-800 pt-4 md:block">
-          <div className="mb-3 flex items-center justify-between text-xs">
-            <span className="flex items-center gap-1.5 text-slate-400">
-              <Radio className={`h-3.5 w-3.5 ${wsConnected && !livePaused ? 'text-emerald-400' : 'text-slate-500'}`} />
-              {livePaused ? 'Пауза' : wsConnected ? 'Live-поток' : 'Переподкл...'}
-            </span>
-            <button
-              onClick={() => setLivePaused((p) => !p)}
-              title={livePaused ? 'Возобновить поток' : 'Пауза'}
-              className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-            >
-              {livePaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-            </button>
-          </div>
-          <div className="flex items-center justify-between">
-            <div>
-              <div className="text-xs font-medium text-slate-200">{user.username}</div>
-              <div className="text-[11px] text-emerald-400">{user.role}</div>
+              ))}
+            </nav>
+            <div className="mt-auto flex items-center justify-between border-t border-[var(--border-subtle)] py-4">
+              <div className="min-w-0"><b className="block truncate">{user.username}</b>
+                <span className="text-sm text-[var(--text-secondary)]">{roleLabels[user.role]}</span>
+              </div>
+              <button className="icon-btn" onClick={logout} aria-label="Выйти из системы" title="Выйти"><LogOut /></button>
             </div>
-            <button
-              onClick={logout}
-              title="Выйти"
-              className="cursor-pointer rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-red-400"
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
           </div>
-        </div>
-      </aside>
-
-      {/* Main Content */}
-      <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
-        {tab === 'dashboard' && (
-          <DashboardView
-            user={user}
-            servers={servers}
-            alerts={alerts}
-            onSelectServer={(id) => {
-              setSelectedServerId(id);
-              setTab('detail');
-            }}
-            onRefresh={loadData}
-          />
-        )}
-
-        {tab === 'detail' && selectedServer && (
-          <ServerDetailView
-            user={user}
-            server={selectedServer}
-            onBack={() => setTab('dashboard')}
-            onOpenTerminal={() => setTab('terminal')}
-            onOpenFiles={() => setTab('files')}
-          />
-        )}
-
-        {tab === 'terminal' && (
-          <TerminalView
-            user={user}
-            servers={servers}
-            selectedServerId={selectedServerId}
-            onSelectServer={setSelectedServerId}
-          />
-        )}
-
-        {tab === 'files' && (
-          <FileManagerView
-            servers={servers}
-            selectedServerId={selectedServerId}
-            onSelectServer={setSelectedServerId}
-          />
-        )}
-
-        {tab === 'p2p' && <P2PTransferView servers={servers} />}
-
-        {tab === 'alerts' && <AlertsView user={user} alerts={alerts} onRefresh={loadData} />}
-
-        {tab === 'users' && user.role === 'Administrator' && <UsersRBACView />}
-
-        {tab === 'audit' && user.role === 'Administrator' && <AuditLogsView />}
+        </Dialog>
+      )}
+      <main className="app-width content">
+        {connection === 'lost' && !paused && <div role="status" className="data-error">
+          <WifiOff /> Связь прервана. Повторяем подключение.
+          {lastUpdate && ' Последние данные в ' + lastUpdate.toLocaleTimeString('ru-RU')}
+        </div>}
+        {([['серверы', live.serverError, live.serverTime], ['уведомления', live.alertError, live.alertTime]] as const)
+          .map(([name, error, time]) => error && (
+            <div key={name} className="data-error" role="alert">
+              <CircleAlert /> Не удалось загрузить {name}.{time && ' Последняя загрузка в ' + time.toLocaleTimeString('ru-RU')}
+              <button onClick={live.refresh} className="underline">Повторить</button>
+            </div>
+          ))}
+        {tab === 'dashboard' && <DashboardView user={user} servers={servers} summary={summary}
+          loading={!live.servers} failed={live.serverError} port={port} paused={paused}
+          onSelectServer={id => { setSelectedServerId(id); navigate('detail'); }}
+          onOpenAlerts={() => navigate('alerts')} onRefresh={live.refresh} />}
+        {tab === 'detail' && node && <ServerDetailView key={node.id} user={user} server={node} paused={paused}
+          onBack={() => navigate('dashboard')} onOpenTerminal={() => navigate('terminal')} onOpenFiles={() => navigate('files')} />}
+        {tab === 'terminal' && <TerminalView key={node?.id ?? servers[0]?.id} user={user} servers={servers} selectedServerId={node?.id ?? null} onSelectServer={setSelectedServerId} />}
+        {tab === 'files' && <FileManagerView key={node?.id ?? servers[0]?.id} servers={servers} selectedServerId={node?.id ?? null} onSelectServer={setSelectedServerId} />}
+        {tab === 'p2p' && <P2PTransferView user={user} servers={servers} />}
+        {tab === 'alerts' && <AlertsView user={user} summary={summary} onRefresh={live.refreshAlerts} />}
+        {tab === 'users' && <UsersRBACView />}
+        {tab === 'audit' && <AuditLogsView user={user} />}
       </main>
-    </div>
+    </>
   );
 }
 

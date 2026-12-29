@@ -1,15 +1,20 @@
 import React, { useState } from 'react';
-import { Server, ShieldCheck, AlertCircle, LogIn } from 'lucide-react';
+import { Activity, AlertCircle, LogIn } from 'lucide-react';
 import { apiFetch, setStoredToken } from '../api';
-import { AuthUser } from '../types';
+import { AuthUser, PublicConfig, roleLabels } from '../types';
+import { Theme } from '../theme';
+import { ThemeToggle } from './ThemeToggle';
 
 interface LoginViewProps {
+  accounts?: PublicConfig['demo_accounts'];
   onLogin: (user: AuthUser) => void;
+  theme: Theme;
+  onThemeChange: (theme: Theme) => void;
 }
 
-export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
-  const [username, setUsername] = useState('admin');
-  const [password, setPassword] = useState('admin123');
+export const LoginView: React.FC<LoginViewProps> = ({ onLogin, theme, onThemeChange, accounts }) => {
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -31,27 +36,25 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
     }
   };
 
-  const fillDemo = (u: string, p: string) => {
-    setUsername(u);
-    setPassword(p);
-    setError('');
-  };
-
   return (
-    <div className="flex min-h-dvh items-center justify-center bg-[#0F172A] px-4 py-12">
-      <div className="w-full max-w-md rounded-2xl border border-slate-700/80 bg-[#1B2336]/95 p-8 shadow-2xl backdrop-blur-md">
+    <div className="relative flex min-h-dvh items-center justify-center bg-[var(--bg-canvas)] px-4 pt-20 pb-12">
+      <div className="absolute top-4 right-4 sm:top-6 sm:right-6">
+        <ThemeToggle theme={theme} onChange={onThemeChange} />
+      </div>
+
+      <div className="card-modal w-full max-w-md rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 sm:p-8">
         <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
-            <Server className="h-6 w-6" />
+          <div className="flex h-11 w-11 items-center justify-center rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]">
+            <Activity className="h-5 w-5" />
           </div>
           <div>
-            <h1 className="text-xl font-semibold tracking-tight text-slate-100">InfraPulse</h1>
-            <p className="text-xs text-slate-400">Мониторинг и управление серверами</p>
+            <h1 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">InfraPulse</h1>
+            <p className="text-[13px] text-[var(--text-secondary)]">Мониторинг и управление серверами</p>
           </div>
         </div>
 
         {error && (
-          <div className="mb-4 flex items-center gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2.5 text-sm text-red-300">
+          <div className="mb-4 flex items-center gap-2 rounded-lg border border-[var(--status-err-border)] bg-[var(--status-err-soft)] px-3.5 py-2.5 text-sm text-[var(--status-err)]">
             <AlertCircle className="h-4 w-4 shrink-0" />
             <span>{error}</span>
           </div>
@@ -59,64 +62,55 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
 
         <form onSubmit={submit} className="space-y-4">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">Логин пользователя</label>
+            <label htmlFor="login-username" className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+              Логин пользователя
+            </label>
             <input
+              id="login-username" autoComplete="username"
               type="text"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              className="w-full rounded-lg border border-slate-600 bg-[#0F172A] px-3.5 py-2.5 text-sm text-slate-100 outline-none transition focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500"
+              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-inset)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)]"
               required
             />
           </div>
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">Пароль</label>
+            <label htmlFor="login-password" className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+              Пароль
+            </label>
             <input
+              id="login-password" autoComplete="current-password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="w-full rounded-lg border border-slate-600 bg-[#0F172A] px-3.5 py-2.5 text-sm text-slate-100 outline-none transition focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500"
+              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-inset)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)]"
               required
             />
           </div>
           <button
             type="submit"
             disabled={loading}
-            className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-[#22C55E] px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+            className="flex min-h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--accent-fg)] transition-colors duration-150 hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
             <LogIn className="h-4 w-4" />
-            {loading ? 'Вход...' : 'Войти в панель'}
+            {loading ? 'Вход…' : 'Войти в панель'}
           </button>
         </form>
 
-        <div className="mt-6 border-t border-slate-700/70 pt-4">
-          <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-slate-400">
-            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-            <span>Ролевые учётные записи (RBAC):</span>
+        {!!accounts?.length && (
+          <div className="mt-6 border-t border-[var(--border-subtle)] pt-4">
+            <div className="mb-2 text-[13px] text-[var(--text-secondary)]">Локальный деморежим</div>
+            <div className="flex flex-wrap gap-2">
+              {accounts.map(account => (
+                <button key={account.role} type="button" className="soft-btn" onClick={() => {
+                  setUsername(account.username);
+                  setPassword(account.password);
+                  setError('');
+                }}>{roleLabels[account.role]}</button>
+              ))}
+            </div>
           </div>
-          <div className="grid grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={() => fillDemo('admin', 'admin123')}
-              className="cursor-pointer rounded-lg border border-slate-700 bg-[#272F42] px-2 py-1.5 text-xs text-slate-200 transition hover:border-emerald-500/50"
-            >
-              Administrator
-            </button>
-            <button
-              type="button"
-              onClick={() => fillDemo('operator', 'operator123')}
-              className="cursor-pointer rounded-lg border border-slate-700 bg-[#272F42] px-2 py-1.5 text-xs text-slate-200 transition hover:border-emerald-500/50"
-            >
-              Operator
-            </button>
-            <button
-              type="button"
-              onClick={() => fillDemo('viewer', 'viewer123')}
-              className="cursor-pointer rounded-lg border border-slate-700 bg-[#272F42] px-2 py-1.5 text-xs text-slate-200 transition hover:border-emerald-500/50"
-            >
-              Viewer
-            </button>
-          </div>
-        </div>
+        )}
       </div>
     </div>
   );

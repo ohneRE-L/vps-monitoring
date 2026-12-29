@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -14,16 +13,18 @@ import (
 )
 
 type AgentClient struct {
-	serverURL   string
-	agentUID    string
-	agentToken  string
-	listenIP    string
-	interval    time.Duration
-	collector   *Collector
-	ring        *RingBuffer
-	sendCh      chan shared.Envelope
-	writeMu     sync.Mutex
-	conn        *websocket.Conn
+	serverURL  string
+	agentUID   string
+	agentToken string
+	listenIP   string
+	interval   time.Duration
+	collector  *Collector
+	traffic    *trafficMeter
+	ring       *RingBuffer
+	sendCh     chan shared.Envelope
+	wakeup     chan struct{}
+	retry      *shared.TelemetryPayload
+	dropped    uint64
 }
 
 func NewAgentClient(serverURL, agentUID, agentToken, listenIP string, interval time.Duration) *AgentClient {
@@ -34,12 +35,17 @@ func NewAgentClient(serverURL, agentUID, agentToken, listenIP string, interval t
 		listenIP:   listenIP,
 		interval:   interval,
 		collector:  NewCollector(),
+		traffic:    newTrafficMeter(),
 		ring:       NewRingBuffer(512),
 		sendCh:     make(chan shared.Envelope, 64),
+		wakeup:     make(chan struct{}, 1),
 	}
 }
 
 func (a *AgentClient) Run(ctx context.Context) {
+	stopTraffic := a.traffic.start(ctx)
+	defer stopTraffic()
+
 	// Goroutine 1: Metrics collection on drift-free time.Ticker
 	go a.collectLoop(ctx)
 
@@ -78,17 +84,15 @@ func (a *AgentClient) collectLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			payload := a.collector.Collect()
-			env := shared.Envelope{
-				Type:    shared.MsgTelemetry,
-				Payload: payload,
+			payload.BufferedSamples = a.ring.Len()
+			payload.DroppedSamples = a.dropped
+			if evicted := a.ring.Push(payload); evicted != nil {
+				a.dropped++
+				a.collector.Release(evicted)
 			}
-			// Non-blocking send: if channel is full / disconnected, store in RingBuffer
 			select {
-			case a.sendCh <- env:
+			case a.wakeup <- struct{}{}:
 			default:
-				if evicted := a.ring.Push(payload); evicted != nil {
-					a.collector.Release(evicted)
-				}
 			}
 		}
 	}
@@ -98,31 +102,26 @@ func (a *AgentClient) connectAndServe(ctx context.Context) error {
 	header := http.Header{}
 	header.Set("X-Agent-UID", a.agentUID)
 	header.Set("X-Agent-Token", a.agentToken)
+	header.Set("X-Agent-Traffic", "1")
+	header.Set("X-Agent-Protocol", "2")
+	header.Set("X-Agent-P2P-Dir", "1")
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 10 * time.Second,
 	}
-	conn, _, err := dialer.DialContext(ctx, a.serverURL, header)
+	conn, response, err := dialer.DialContext(ctx, a.serverURL, header)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 
-	a.writeMu.Lock()
-	a.conn = conn
-	a.writeMu.Unlock()
-
-	defer func() {
-		a.writeMu.Lock()
-		a.conn = nil
-		a.writeMu.Unlock()
-	}()
+	acknowledge := response.Header.Get("X-Telemetry-Ack") == "1"
 
 	// Send AgentHello
 	hello := a.collector.HostInfo()
 	hello.AgentUID = a.agentUID
 	hello.ListenIP = a.listenIP
-	if err := a.writeJSON(shared.Envelope{
+	if err := conn.WriteJSON(shared.Envelope{
 		Type:    shared.MsgAgentHello,
 		Payload: hello,
 	}); err != nil {
@@ -131,45 +130,8 @@ func (a *AgentClient) connectAndServe(ctx context.Context) error {
 
 	log.Printf("[agent] connected to %s as %s", a.serverURL, a.agentUID)
 
-	// Flush RingBuffer frames accumulated during disconnect
-	for {
-		buffered, ok := a.ring.Pop()
-		if !ok {
-			break
-		}
-		err := a.writeJSON(shared.Envelope{
-			Type:    shared.MsgTelemetry,
-			Payload: buffered,
-		})
-		a.collector.Release(buffered)
-		if err != nil {
-			return err
-		}
-	}
-
-	// Writer goroutine
-	errCh := make(chan error, 2)
-	subCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	go func() {
-		for {
-			select {
-			case <-subCtx.Done():
-				return
-			case env := <-a.sendCh:
-				err := a.writeJSON(env)
-				if p, ok := env.Payload.(*shared.TelemetryPayload); ok {
-					a.collector.Release(p)
-				}
-				if err != nil {
-					errCh <- err
-					return
-				}
-			}
-		}
-	}()
-
+	errCh := make(chan error, 1)
+	acks := make(chan string, 1)
 	// Reader loop (commands, file manager ops, P2P directives)
 	go func() {
 		for {
@@ -182,26 +144,75 @@ func (a *AgentClient) connectAndServe(ctx context.Context) error {
 			if err := json.Unmarshal(raw, &env); err != nil {
 				continue
 			}
+			if env.Type == shared.MsgServerAck {
+				select {
+				case acks <- env.RequestID:
+				default:
+				}
+				continue
+			}
 			go a.handleServerMessage(env)
 		}
 	}()
 
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-errCh:
-		return err
+	// One writer and one FIFO for all samples. Retain the in-flight
+	// sample across reconnects until the server confirms the insert.
+	var awaiting string
+	var deadline <-chan time.Time
+	for {
+		if a.retry == nil && a.ring.Len() > 0 && len(a.sendCh) == 0 {
+			a.retry, _ = a.ring.Pop()
+		}
+		if a.retry != nil && awaiting == "" {
+			id := a.retry.Timestamp.UTC().Format(time.RFC3339Nano)
+			env := shared.Envelope{Type: shared.MsgTelemetry, Payload: a.retry}
+			if acknowledge {
+				env.RequestID = id
+			}
+			if err := writeAgentFrame(conn, env); err != nil {
+				return err
+			}
+			if acknowledge {
+				awaiting = id
+				deadline = time.After(20 * time.Second)
+			} else {
+				a.collector.Release(a.retry)
+				a.retry = nil
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-errCh:
+			return err
+		case <-deadline:
+			return context.DeadlineExceeded
+		case id := <-acks:
+			if id == awaiting && a.retry != nil {
+				a.collector.Release(a.retry)
+				a.retry = nil
+				awaiting = ""
+				deadline = nil
+			}
+		case <-a.wakeup:
+		case env := <-a.sendCh:
+			if p, ok := env.Payload.(*shared.TelemetryPayload); ok {
+				if err := writeAgentFrame(conn, env); err != nil {
+					a.retry = p
+					return err
+				}
+				a.collector.Release(p)
+			} else if err := writeAgentFrame(conn, env); err != nil {
+				return err
+			}
+		}
 	}
 }
 
-func (a *AgentClient) writeJSON(env shared.Envelope) error {
-	a.writeMu.Lock()
-	defer a.writeMu.Unlock()
-	if a.conn == nil {
-		return websocket.ErrCloseSent
-	}
-	_ = a.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	return a.conn.WriteJSON(env)
+func writeAgentFrame(conn *websocket.Conn, env shared.Envelope) error {
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return conn.WriteJSON(env)
 }
 
 func (a *AgentClient) sendNonBlocking(env shared.Envelope) {
@@ -216,6 +227,13 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 	b, _ := json.Marshal(env.Payload)
 
 	switch env.Type {
+	case shared.MsgGetTraffic:
+		period, _ := env.Payload.(string)
+		a.sendNonBlocking(shared.Envelope{
+			Type: shared.MsgTrafficResult, RequestID: env.RequestID,
+			Payload: a.traffic.snapshot(time.Now(), shared.TrafficWindow(period)),
+		})
+
 	case shared.MsgExecCommand:
 		var req shared.ExecCommandRequest
 		if err := json.Unmarshal(b, &req); err != nil {
@@ -268,5 +286,12 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 				Payload: st,
 			})
 		})
+
+	case shared.MsgP2PCancel:
+		var req shared.P2PCancelRequest
+		if err := json.Unmarshal(b, &req); err != nil {
+			return
+		}
+		CancelP2P(req.TransferID)
 	}
 }

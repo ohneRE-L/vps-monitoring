@@ -5,7 +5,18 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
+User=server-agent
+Group=server-agent
+StateDirectory=server-agent
+StateDirectoryMode=0700
+Environment=AGENT_FILES_DIR=/var/lib/server-agent/files
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+UMask=0077
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
 ExecStart=/usr/local/bin/server-agent
 EnvironmentFile=-/etc/server-agent/agent.env
 Environment=GOMAXPROCS=1

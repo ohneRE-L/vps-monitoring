@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"net"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -33,11 +36,16 @@ func CheckPassword(hash, pw string) bool {
 }
 
 func IssueToken(secret string, userID int, username, role string) (string, error) {
+	var id [24]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "", err
+	}
 	claims := Claims{
 		UserID:   userID,
 		Username: username,
 		Role:     role,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        hex.EncodeToString(id[:]),
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(24 * time.Hour)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 		},
@@ -48,7 +56,7 @@ func IssueToken(secret string, userID int, username, role string) (string, error
 
 func ParseToken(secret, tokenStr string) (*Claims, error) {
 	tok, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+		if t.Method != jwt.SigningMethodHS256 {
 			return nil, errors.New("unexpected signing method")
 		}
 		return []byte(secret), nil
@@ -56,27 +64,32 @@ func ParseToken(secret, tokenStr string) (*Claims, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c, ok := tok.Claims.(*Claims); ok && tok.Valid {
+	if c, ok := tok.Claims.(*Claims); ok && tok.Valid && c.ID != "" && c.ExpiresAt != nil {
 		return c, nil
 	}
 	return nil, errors.New("invalid token")
 }
 
-func Middleware(secret string) func(http.Handler) http.Handler {
+func SessionActive(ctx context.Context, pool *pgxpool.Pool, c *Claims) bool {
+	var active bool
+	err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM user_sessions s JOIN users u ON u.id=s.user_id JOIN roles r ON r.id=u.role_id
+		WHERE s.id=$1 AND s.user_id=$2 AND s.expires_at>now() AND u.is_active AND r.name=$3 AND u.username=$4)`, c.ID, c.UserID, c.Role, c.Username).Scan(&active)
+	return err == nil && active
+}
+
+func Middleware(secret string, pool ...*pgxpool.Pool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw := ""
 			if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 				raw = strings.TrimPrefix(h, "Bearer ")
-			} else if q := r.URL.Query().Get("token"); q != "" {
-				raw = q
 			}
 			if raw == "" {
 				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 				return
 			}
 			claims, err := ParseToken(secret, raw)
-			if err != nil {
+			if err != nil || (len(pool) > 0 && !SessionActive(r.Context(), pool[0], claims)) {
 				http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
 				return
 			}
@@ -110,10 +123,6 @@ func RequireRoles(roles ...string) func(http.Handler) http.Handler {
 }
 
 func ClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[0])
-	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr

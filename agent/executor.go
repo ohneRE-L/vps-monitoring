@@ -4,7 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"fmt"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,7 +25,11 @@ var protectedPaths = []string{
 func isProtectedPath(p string) bool {
 	cleaned := filepath.Clean(p)
 	for _, prot := range protectedPaths {
-		if strings.EqualFold(cleaned, filepath.Clean(prot)) {
+		base := filepath.Clean(prot)
+		if strings.EqualFold(cleaned, base) {
+			return true
+		}
+		if base != string(filepath.Separator) && base != "C:\\" && base != filepath.Clean("/var") && strings.HasPrefix(strings.ToLower(cleaned), strings.ToLower(base)+string(filepath.Separator)) {
 			return true
 		}
 	}
@@ -42,11 +47,24 @@ func ExecCommand(req shared.ExecCommandRequest) shared.ExecCommandResult {
 	defer cancel()
 
 	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, "cmd", "/C", "chcp 65001 >nul && "+req.Command)
+	if args := shared.Diagnostic(req.Command); args != nil && (req.Role == "Administrator" || req.Role == "Operator" || req.Role == "monitor") {
+		cmd = exec.CommandContext(ctx, args[0], args[1:]...)
+	} else if args := managedService(req); args != nil {
+		cmd = exec.CommandContext(ctx, "systemctl", args...)
+	} else if req.Role == "Administrator" && req.Confirmed && os.Getenv("AGENT_ALLOW_SHELL") == "1" && os.Geteuid() != 0 {
+		if runtime.GOOS == "windows" {
+			cmd = exec.CommandContext(ctx, "cmd", "/C", req.Command)
+		} else {
+			cmd = exec.CommandContext(ctx, "/bin/sh", "-c", req.Command)
+		}
 	} else {
-		cmd = exec.CommandContext(ctx, "sh", "-c", req.Command)
+		return shared.ExecCommandResult{ExitCode: -1, Error: "Команда запрещена политикой агента"}
 	}
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
+	if runtime.GOOS == "windows" {
+		cmd.Env = []string{"SystemRoot=" + os.Getenv("SystemRoot"), "PATH=" + filepath.Join(os.Getenv("SystemRoot"), "System32")}
+	}
+	cmd.WaitDelay = 2 * time.Second
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -73,95 +91,131 @@ func ExecCommand(req shared.ExecCommandRequest) shared.ExecCommandResult {
 	return res
 }
 
-// HandleFileOp performs file manager operations with system path protection.
-func HandleFileOp(req shared.FileOpRequest) shared.FileOpResult {
-	if req.Path == "" {
-		if runtime.GOOS == "windows" {
-			req.Path = "C:\\"
-		} else {
-			req.Path = "/"
+func managedService(req shared.ExecCommandRequest) []string {
+	if runtime.GOOS != "linux" || req.Role != "Administrator" || !req.Confirmed || os.Geteuid() == 0 {
+		return nil
+	}
+	fields := strings.Fields(req.Command)
+	if len(fields) != 3 || fields[0] != "systemctl" || !shared.ValidServiceName(fields[2]) {
+		return nil
+	}
+	if fields[1] != "start" && fields[1] != "stop" && fields[1] != "restart" {
+		return nil
+	}
+	for _, name := range strings.Split(os.Getenv("AGENT_MANAGED_SERVICES"), ",") {
+		if strings.TrimSpace(name) == fields[2] {
+			return []string{"--no-pager", "--no-ask-password", fields[1], "--", fields[2]}
 		}
 	}
-	cleanPath := filepath.Clean(req.Path)
+	return nil
+}
 
+func filesDir() (string, error) {
+	dir := os.Getenv("AGENT_FILES_DIR")
+	if dir == "" {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(base, "InfraPulse", "files")
+	}
+	if !filepath.IsAbs(dir) || isProtectedPath(dir) {
+		return "", errors.New("invalid agent files directory")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func filesRoot() (*os.Root, error) {
+	dir, err := filesDir()
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(dir)
+}
+
+const downloadLimit = 10 * 1024 * 1024
+
+func HandleFileOp(req shared.FileOpRequest) shared.FileOpResult {
+	if !shared.FilePathAllowed(req.Path) || (req.Op != "list" && req.Path == ".") ||
+		(req.Op == "rename" && (!shared.FilePathAllowed(req.NewPath) || req.NewPath == ".")) {
+		return shared.FileOpResult{Error: "Недопустимый путь"}
+	}
+	root, err := filesRoot()
+	if err != nil {
+		return shared.FileOpResult{Error: err.Error()}
+	}
+	defer root.Close()
+	fail := func(err error) shared.FileOpResult { return shared.FileOpResult{Error: err.Error()} }
 	switch req.Op {
 	case "list":
-		entries, err := os.ReadDir(cleanPath)
+		dir, err := root.Open(req.Path)
 		if err != nil {
-			return shared.FileOpResult{OK: false, Error: err.Error()}
+			return fail(err)
+		}
+		defer dir.Close()
+		entries, err := dir.ReadDir(-1)
+		if err != nil {
+			return fail(err)
 		}
 		out := make([]shared.FileEntry, 0, len(entries))
-		for _, e := range entries {
-			info, err := e.Info()
-			if err != nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if !shared.FilePathAllowed(name) || strings.HasPrefix(name, ".infrapulse-") {
 				continue
 			}
-			out = append(out, shared.FileEntry{
-				Name:    e.Name(),
-				Path:    filepath.Join(cleanPath, e.Name()),
-				IsDir:   e.IsDir(),
-				Size:    info.Size(),
-				Mode:    info.Mode().String(),
-				ModTime: info.ModTime().UTC(),
-			})
+			path := name
+			if req.Path != "." {
+				path = req.Path + "/" + name
+			}
+			info, err := root.Lstat(path)
+			if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
+				continue
+			}
+			out = append(out, shared.FileEntry{Name: name, Path: path, IsDir: info.IsDir(), Size: info.Size(), Mode: info.Mode().String(), ModTime: info.ModTime().UTC()})
 		}
 		return shared.FileOpResult{OK: true, Entries: out}
-
 	case "read":
-		info, err := os.Stat(cleanPath)
+		f, err := openRegular(root, req.Path)
 		if err != nil {
-			return shared.FileOpResult{OK: false, Error: err.Error()}
+			return fail(err)
 		}
-		if info.Size() > 10*1024*1024 {
-			return shared.FileOpResult{OK: false, Error: "file exceeds 10MB direct download limit; use Agent-to-Agent transfer"}
-		}
-		data, err := os.ReadFile(cleanPath)
+		defer f.Close()
+		data, err := io.ReadAll(io.LimitReader(f, downloadLimit+1))
 		if err != nil {
-			return shared.FileOpResult{OK: false, Error: err.Error()}
+			return fail(err)
 		}
-		return shared.FileOpResult{
-			OK:      true,
-			DataB64: base64.StdEncoding.EncodeToString(data),
+		if len(data) > downloadLimit {
+			return shared.FileOpResult{Error: "Для файлов больше 10 МиБ используйте P2P"}
 		}
-
+		return shared.FileOpResult{OK: true, DataB64: base64.StdEncoding.EncodeToString(data)}
 	case "write":
-		if isProtectedPath(cleanPath) {
-			return shared.FileOpResult{OK: false, Error: fmt.Sprintf("refused: %s is a protected system path", cleanPath)}
+		if len(req.DataB64) > base64.StdEncoding.EncodedLen(downloadLimit) {
+			return shared.FileOpResult{Error: "Файл больше 10 МиБ"}
 		}
 		data, err := base64.StdEncoding.DecodeString(req.DataB64)
 		if err != nil {
-			return shared.FileOpResult{OK: false, Error: "invalid base64 payload"}
+			return fail(err)
 		}
-		if err := os.WriteFile(cleanPath, data, 0644); err != nil {
-			return shared.FileOpResult{OK: false, Error: err.Error()}
-		}
-		return shared.FileOpResult{OK: true}
-
+		err = storeFile(root, req.Path, bytes.NewReader(data), false, nil)
 	case "mkdir":
-		if err := os.MkdirAll(cleanPath, 0755); err != nil {
-			return shared.FileOpResult{OK: false, Error: err.Error()}
-		}
-		return shared.FileOpResult{OK: true}
-
+		err = root.Mkdir(req.Path, 0700)
 	case "delete":
-		if isProtectedPath(cleanPath) {
-			return shared.FileOpResult{OK: false, Error: fmt.Sprintf("refused: cannot delete protected system path %s", cleanPath)}
-		}
-		if err := os.RemoveAll(cleanPath); err != nil {
-			return shared.FileOpResult{OK: false, Error: err.Error()}
-		}
-		return shared.FileOpResult{OK: true}
-
+		err = root.Remove(req.Path)
 	case "rename":
-		if isProtectedPath(cleanPath) || req.NewPath == "" || isProtectedPath(req.NewPath) {
-			return shared.FileOpResult{OK: false, Error: "refused: protected system path or empty target"}
+		fileChanges.Lock()
+		defer fileChanges.Unlock()
+		if _, err := root.Lstat(req.NewPath); !errors.Is(err, os.ErrNotExist) {
+			return shared.FileOpResult{Error: "Путь назначения уже занят или недоступен"}
 		}
-		if err := os.Rename(cleanPath, filepath.Clean(req.NewPath)); err != nil {
-			return shared.FileOpResult{OK: false, Error: err.Error()}
-		}
-		return shared.FileOpResult{OK: true}
-
+		err = root.Rename(req.Path, req.NewPath)
 	default:
-		return shared.FileOpResult{OK: false, Error: "unsupported file operation: " + req.Op}
+		return shared.FileOpResult{Error: "Неизвестная операция"}
 	}
+	if err != nil {
+		return fail(err)
+	}
+	return shared.FileOpResult{OK: true}
 }

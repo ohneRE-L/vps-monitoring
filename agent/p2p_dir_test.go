@@ -1,0 +1,111 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"server-monitor/shared"
+)
+
+func TestP2PDirectoryAndAnyPath(t *testing.T) {
+	base := t.TempDir()
+	srcDir := filepath.Join(base, "src")
+	dstDir := filepath.Join(base, "dst")
+	if err := os.MkdirAll(filepath.Join(srcDir, "nested"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "root.txt"), []byte("hello root"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "nested", "a.bin"), []byte("nested-data-123"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Absolute path must be refused without AllowAnyPath.
+	if ready := StartP2PReceiver(shared.P2PListenRequest{TransferID: 1, TargetPath: dstDir, Token: "tok"}, "127.0.0.1", func(shared.P2PStatusUpdate) {}); ready.Error == "" {
+		t.Fatal("expected absolute path to be rejected without AllowAnyPath")
+	}
+
+	// Transfer full directory with AllowAnyPath=true.
+	recvDone := make(chan shared.P2PStatusUpdate, 4)
+	ready := StartP2PReceiver(shared.P2PListenRequest{
+		TransferID:   2,
+		TargetPath:   dstDir,
+		Token:        "tok2",
+		AllowAnyPath: true,
+	}, "127.0.0.1", func(st shared.P2PStatusUpdate) { recvDone <- st })
+	if ready.Error != "" {
+		t.Fatalf("listen failed: %s", ready.Error)
+	}
+	sendDone := make(chan shared.P2PStatusUpdate, 8)
+	ExecuteP2PSend(shared.P2PSendRequest{
+		TransferID:   2,
+		SourcePath:   srcDir,
+		TargetAddr:   ready.ListenAddr,
+		Token:        "tok2",
+		CertSHA256:   ready.CertSHA256,
+		AllowAnyPath: true,
+	}, func(st shared.P2PStatusUpdate) { sendDone <- st })
+
+	select {
+	case st := <-recvDone:
+		if st.Status != "completed" || st.EntryType != "dir" {
+			t.Fatalf("unexpected receiver status: %+v", st)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for receiver")
+	}
+	got, err := os.ReadFile(filepath.Join(dstDir, "nested", "a.bin"))
+	if err != nil || string(got) != "nested-data-123" {
+		t.Fatalf("unexpected transferred file: %q err=%v", got, err)
+	}
+
+	// Existing directory must not be overwritten without Replace=true.
+	exists := StartP2PReceiver(shared.P2PListenRequest{
+		TransferID:   3,
+		TargetPath:   dstDir,
+		Token:        "tok3",
+		AllowAnyPath: true,
+	}, "127.0.0.1", func(shared.P2PStatusUpdate) {})
+	if !exists.Exists {
+		t.Fatalf("expected Exists=true for existing directory, got %+v", exists)
+	}
+
+	// Overwrite with Replace=true succeeds cleanly and replaces contents.
+	if err := os.WriteFile(filepath.Join(srcDir, "root.txt"), []byte("updated-root"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	recvReplace := make(chan shared.P2PStatusUpdate, 4)
+	readyReplace := StartP2PReceiver(shared.P2PListenRequest{
+		TransferID:   4,
+		TargetPath:   dstDir,
+		Token:        "tok4",
+		AllowAnyPath: true,
+		Replace:      true,
+	}, "127.0.0.1", func(st shared.P2PStatusUpdate) { recvReplace <- st })
+	if readyReplace.Error != "" {
+		t.Fatalf("replace listen failed: %s", readyReplace.Error)
+	}
+	ExecuteP2PSend(shared.P2PSendRequest{
+		TransferID:   4,
+		SourcePath:   srcDir,
+		TargetAddr:   readyReplace.ListenAddr,
+		Token:        "tok4",
+		CertSHA256:   readyReplace.CertSHA256,
+		AllowAnyPath: true,
+	}, func(shared.P2PStatusUpdate) {})
+	select {
+	case st := <-recvReplace:
+		if st.Status != "completed" {
+			t.Fatalf("unexpected replace status: %+v", st)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for replace")
+	}
+	got2, err := os.ReadFile(filepath.Join(dstDir, "root.txt"))
+	if err != nil || string(got2) != "updated-root" {
+		t.Fatalf("expected updated-root, got %q err=%v", got2, err)
+	}
+}

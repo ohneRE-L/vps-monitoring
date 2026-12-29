@@ -34,13 +34,18 @@ if [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "amd64" ]; then
   echo "Warning: prebuilt binary targets x86_64 (detected: $ARCH)"
 fi
 
+if ! id -u server-agent >/dev/null 2>&1; then
+  useradd --system --user-group --home-dir /var/lib/server-agent --no-create-home --shell /usr/sbin/nologin server-agent
+fi
+
 echo "[1/4] Downloading server-agent..."
 curl -fsSL "$BIN_URL" -o /usr/local/bin/server-agent.tmp
 chmod 0755 /usr/local/bin/server-agent.tmp
 mv /usr/local/bin/server-agent.tmp /usr/local/bin/server-agent
 
 echo "[2/4] Writing /etc/server-agent/agent.env..."
-mkdir -p /etc/server-agent
+install -d -m 0700 /etc/server-agent
+umask 077
 cat > /etc/server-agent/agent.env <<EOF
 SERVER_URL=${SERVER_URL}
 AGENT_UID=${AGENT_UID}
@@ -58,7 +63,18 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
+User=server-agent
+Group=server-agent
+StateDirectory=server-agent
+StateDirectoryMode=0700
+Environment=AGENT_FILES_DIR=/var/lib/server-agent/files
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+UMask=0077
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
 ExecStart=/usr/local/bin/server-agent
 EnvironmentFile=-/etc/server-agent/agent.env
 Environment=GOMAXPROCS=1
@@ -74,5 +90,6 @@ EOF
 
 echo "[4/4] Enabling and starting server-agent..."
 systemctl daemon-reload
-systemctl enable --now server-agent
+systemctl enable server-agent
+systemctl restart server-agent
 systemctl --no-pager --full status server-agent | head -n 12

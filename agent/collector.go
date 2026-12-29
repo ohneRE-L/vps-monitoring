@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"math"
+	"os"
 	"runtime"
 	"sort"
 	"strings"
@@ -21,13 +23,18 @@ import (
 
 // Collector gathers OS & hardware metrics via gopsutil using sync.Pool to minimize GC pressure.
 type Collector struct {
-	pool        sync.Pool
-	prevNetRx   uint64
-	prevNetTx   uint64
-	prevDiskRd  uint64
-	prevDiskWr  uint64
-	prevTime    time.Time
-	initialized bool
+	processTimes    map[int32]processSample
+	lastProcesses   []shared.ProcessInfo
+	lastProcessTime time.Time
+	processCount    int
+	self            shared.ProcessInfo
+	pool            sync.Pool
+	prevNetRx       uint64
+	prevNetTx       uint64
+	prevDiskRd      uint64
+	prevDiskWr      uint64
+	prevTime        time.Time
+	initialized     bool
 }
 
 func NewCollector() *Collector {
@@ -46,9 +53,14 @@ func NewCollector() *Collector {
 
 func (c *Collector) Acquire() *shared.TelemetryPayload {
 	p := c.pool.Get().(*shared.TelemetryPayload)
-	p.PerCoreCPU = p.PerCoreCPU[:0]
-	p.Disks = p.Disks[:0]
-	p.TopProcesses = p.TopProcesses[:0]
+	perCore := p.PerCoreCPU[:0]
+	disks := p.Disks[:0]
+	procs := p.TopProcesses[:0]
+	*p = shared.TelemetryPayload{
+		PerCoreCPU:   perCore,
+		Disks:        disks,
+		TopProcesses: procs,
+	}
 	return p
 }
 
@@ -88,7 +100,7 @@ func (c *Collector) HostInfo() shared.AgentHello {
 	}
 
 	return shared.AgentHello{
-		Version:       "1.0.0",
+		Version:       "1.3.0",
 		Hostname:      hostname,
 		OSName:        osName,
 		OSVersion:     osVer,
@@ -119,7 +131,9 @@ func (c *Collector) Collect() *shared.TelemetryPayload {
 	}
 
 	// Memory & Swap
+	p.MemAvailableMB = 0
 	if vm, err := mem.VirtualMemory(); err == nil && vm != nil {
+		p.MemAvailableMB = round2(float64(vm.Available) / (1024 * 1024))
 		p.MemUsedMB = round2(float64(vm.Used) / (1024 * 1024))
 		p.MemTotalMB = round2(float64(vm.Total) / (1024 * 1024))
 		p.MemPercent = round2(vm.UsedPercent)
@@ -152,6 +166,7 @@ func (c *Collector) Collect() *shared.TelemetryPayload {
 			seen[mp] = true
 			if du, err := disk.Usage(mp); err == nil && du != nil && du.Total > 0 {
 				p.Disks = append(p.Disks, shared.DiskPartition{
+					FreeBytes:   du.Free,
 					Mountpoint:  mp,
 					UsedGB:      round2(float64(du.Used) / (1024 * 1024 * 1024)),
 					TotalGB:     round2(float64(du.Total) / (1024 * 1024 * 1024)),
@@ -209,52 +224,78 @@ func (c *Collector) Collect() *shared.TelemetryPayload {
 	if up, err := host.Uptime(); err == nil {
 		p.UptimeSec = up
 	}
-	if procs, err := process.Processes(); err == nil {
-		p.ProcessCount = len(procs)
-		type procSnap struct {
-			info shared.ProcessInfo
-		}
-		snaps := make([]shared.ProcessInfo, 0, len(procs))
-		for _, pr := range procs {
-			name, _ := pr.Name()
-			if name == "" {
-				continue
-			}
-			cpuPct, _ := pr.CPUPercent()
-			memInfo, _ := pr.MemoryInfo()
-			var memMB float64
-			if memInfo != nil {
-				memMB = round2(float64(memInfo.RSS) / (1024 * 1024))
-			}
-			statuses, _ := pr.Status()
-			st := "S"
-			if len(statuses) > 0 {
-				st = statuses[0]
-			}
-			snaps = append(snaps, shared.ProcessInfo{
-				PID:        pr.Pid,
-				Name:       name,
-				CPUPercent: round2(cpuPct),
-				MemMB:      memMB,
-				Status:     st,
-			})
-		}
-		sort.Slice(snaps, func(i, j int) bool {
-			if snaps[i].CPUPercent != snaps[j].CPUPercent {
-				return snaps[i].CPUPercent > snaps[j].CPUPercent
-			}
-			return snaps[i].MemMB > snaps[j].MemMB
-		})
-		limit := 8
-		if len(snaps) < limit {
-			limit = len(snaps)
-		}
-		p.TopProcesses = append(p.TopProcesses, snaps[:limit]...)
+	if now.Sub(c.lastProcessTime) >= 5*time.Second {
+		c.sampleProcesses(now)
 	}
-
+	p.ProcessCount = c.processCount
+	p.TopProcesses = append(p.TopProcesses, c.lastProcesses...)
+	p.AgentCPUPercent = c.self.CPUPercent
+	p.AgentMemMB = c.self.MemMB
 	return p
 }
 
+type processSample struct {
+	started    int64
+	cpuSeconds float64
+}
+
+func (c *Collector) sampleProcesses(now time.Time) {
+	procs, err := processList()
+	if err != nil {
+		return
+	}
+	c.processCount = len(procs)
+	elapsed := now.Sub(c.lastProcessTime).Seconds()
+	c.lastProcessTime = now
+	next := make(map[int32]processSample, len(procs))
+	snaps := make([]shared.ProcessInfo, 0, len(procs))
+	for _, pr := range procs {
+		info, sample, ok := readProcess(pr)
+		if !ok {
+			continue
+		}
+		next[pr.Pid] = sample
+		if prev, ok := c.processTimes[pr.Pid]; ok && prev.started == sample.started && elapsed > 0 {
+			info.CPUPercent = round2(max(0, (sample.cpuSeconds-prev.cpuSeconds)*100/elapsed))
+		}
+		if pr.Pid == int32(os.Getpid()) {
+			c.self = info
+		}
+		snaps = append(snaps, info)
+	}
+	c.processTimes = next
+	sort.Slice(snaps, func(i, j int) bool {
+		if snaps[i].CPUPercent != snaps[j].CPUPercent {
+			return snaps[i].CPUPercent > snaps[j].CPUPercent
+		}
+		return snaps[i].MemMB > snaps[j].MemMB
+	})
+	c.lastProcesses = append(c.lastProcesses[:0], snaps[:min(8, len(snaps))]...)
+}
+
+func readGenericProcess(pr *process.Process) (shared.ProcessInfo, processSample, bool) {
+	name, err := pr.Name()
+	if err != nil || name == "" {
+		return shared.ProcessInfo{}, processSample{}, false
+	}
+	start, err := pr.CreateTime()
+	if err != nil {
+		return shared.ProcessInfo{}, processSample{}, false
+	}
+	times, err := pr.Times()
+	if err != nil {
+		return shared.ProcessInfo{}, processSample{}, false
+	}
+	info := shared.ProcessInfo{PID: pr.Pid, Name: name}
+	if memory, err := pr.MemoryInfo(); err == nil && memory != nil {
+		info.MemMB = round2(float64(memory.RSS) / (1024 * 1024))
+	}
+	if states, err := pr.Status(); err == nil && len(states) > 0 {
+		info.Status = states[0]
+	}
+	return info, processSample{started: start, cpuSeconds: times.User + times.System}, true
+}
+
 func round2(v float64) float64 {
-	return float64(int64(v*100+0.5)) / 100
+	return math.Round(v*100) / 100
 }

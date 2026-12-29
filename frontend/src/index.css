@@ -1,35 +1,199 @@
 @import "tailwindcss";
+@import "./overview.css";
+@import "./charts.css";
+@import "./traffic.css";
 
-:root {
-  --color-background: #0F172A;
-  --color-foreground: #F8FAFC;
-  --color-card: #1B2336;
-  --color-card-foreground: #F8FAFC;
-  --color-primary: #1E293B;
-  --color-secondary: #334155;
-  --color-muted: #272F42;
-  --color-muted-foreground: #94A3B8;
-  --color-border: #334155;
-  --color-accent: #22C55E;
-  --color-warning: #F59E0B;
-  --color-destructive: #EF4444;
+/* Light theme — Cool Steel & Cobalt (default) */
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-canvas: #F4F6F9;
+  --bg-sidebar: #EBEEF4;
+  --bg-surface: #FFFFFF;
+  --bg-surface-hover: #F8FAFC;
+  --bg-inset: #EFF2F7;
+  --bg-muted: #E2E8F0;
+  --bg-overlay: rgba(15, 23, 42, 0.42);
+  --bg-term: #121824;
+  --text-term: #E6EDF7;
+  --text-term-err: #FCA5A5;
+  --text-term-warn: #FCD34D;
+  --text-term-prompt: #60A5FA;
+  --text-term-muted: #94A3B8;
+
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.19);
+  --shadow-modal: 0 20px 50px -12px rgba(15, 23, 42, 0.22);
+
+  --text-primary: #111827;
+  --text-secondary: #475569;
+  --text-muted: #5B6B82;
+
+  --accent: #1D4ED8;
+  --accent-hover: #1E40AF;
+  --accent-fg: #FFFFFF;
+  --accent-text: #1D4ED8;
+  --accent-soft: rgba(29, 78, 216, 0.09);
+  --accent-border: rgba(29, 78, 216, 0.28);
+
+  --status-ok: #047857;
+  --status-ok-solid: #059669;
+  --status-ok-soft: rgba(5, 150, 105, 0.10);
+
+  --status-warn: #B45309;
+  --status-warn-solid: #D97706;
+  --status-warn-soft: rgba(217, 119, 6, 0.11);
+  --status-warn-border: rgba(217, 119, 6, 0.32);
+
+  --status-err: #B91C1C;
+  --status-err-solid: #DC2626;
+  --status-err-soft: rgba(220, 38, 38, 0.09);
+  --status-err-border: rgba(220, 38, 38, 0.28);
+
+  --status-info: #0369A1;
+  --status-neutral-dot: #94A3B8;
+
+  --chart-cpu: #1D4ED8;
+  --chart-ram: #0F766E;
+  --chart-disk: #B45309;
+  --chart-net: #0369A1;
+  --chart-io: #C2410C;
+  --chart-load: #334155;
+  --grid-line: rgba(15, 23, 42, 0.10);
+  --chart-area-top: 0.18;
+  --chart-area-bot: 0.01;
+
+  --scrollbar-thumb: rgba(15, 23, 42, 0.18);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.32);
+  --selection-bg: rgba(29, 78, 216, 0.18);
+
   --font-sans: 'Fira Sans', system-ui, -apple-system, sans-serif;
   --font-mono: 'Fira Code', ui-monospace, SFMono-Regular, monospace;
 }
 
-body {
-  font-family: var(--font-sans);
-  background-color: var(--color-background);
-  color: var(--color-foreground);
-  -webkit-tap-highlight-color: transparent;
+/* Dark theme — Carbon & Cobalt */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-canvas: #0D1117;
+  --bg-sidebar: #121721;
+  --bg-surface: #171D29;
+  --bg-surface-hover: #1D2535;
+  --bg-inset: #0F141D;
+  --bg-muted: #222B3D;
+  --bg-overlay: rgba(4, 7, 13, 0.72);
+  --bg-term: #0A0E14;
+  --text-term: #E6EDF7;
+  --text-term-err: #FCA5A5;
+  --text-term-warn: #FCD34D;
+  --text-term-prompt: #60A5FA;
+  --text-term-muted: #94A3B8;
+
+  --border-subtle: rgba(203, 213, 225, 0.10);
+  --border-strong: rgba(203, 213, 225, 0.21);
+  --shadow-modal: 0 24px 60px -12px rgba(0, 0, 0, 0.60);
+
+  --text-primary: #EDF2F7;
+  --text-secondary: #A6B3C4;
+  --text-muted: #8292A8;
+
+  --accent: #2563EB;
+  --accent-hover: #3B82F6;
+  --accent-fg: #FFFFFF;
+  --accent-text: #7AB4FF;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --accent-border: rgba(122, 180, 255, 0.38);
+
+  --status-ok: #34D399;
+  --status-ok-solid: #10B981;
+  --status-ok-soft: rgba(16, 185, 129, 0.14);
+
+  --status-warn: #FBBF24;
+  --status-warn-solid: #F59E0B;
+  --status-warn-soft: rgba(245, 158, 11, 0.13);
+  --status-warn-border: rgba(251, 191, 36, 0.34);
+
+  --status-err: #F87171;
+  --status-err-solid: #EF4444;
+  --status-err-soft: rgba(239, 68, 68, 0.13);
+  --status-err-border: rgba(248, 113, 113, 0.34);
+
+  --status-info: #38BDF8;
+  --status-neutral-dot: #64748B;
+
+  --chart-cpu: #60A5FA;
+  --chart-ram: #2DD4BF;
+  --chart-disk: #FBBF24;
+  --chart-net: #38BDF8;
+  --chart-io: #FB923C;
+  --chart-load: #CBD5E1;
+  --grid-line: rgba(203, 213, 225, 0.11);
+  --chart-area-top: 0.24;
+  --chart-area-bot: 0.01;
+
+  --scrollbar-thumb: rgba(203, 213, 225, 0.20);
+  --scrollbar-thumb-hover: rgba(203, 213, 225, 0.34);
+  --selection-bg: rgba(59, 130, 246, 0.30);
 }
 
-code, pre, .font-mono {
-  font-family: var(--font-mono);
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+
+  ::selection {
+    background-color: var(--selection-bg);
+    color: var(--text-primary);
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  button:not(:disabled) { cursor: pointer; }
+  button:disabled { cursor: not-allowed; }
+  button, a, select, input, textarea {
+    touch-action: manipulation;
+  }
+
+  input::placeholder, textarea::placeholder {
+    color: var(--text-muted);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 2px;
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.card-modal {
+  box-shadow: var(--shadow-modal);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: var(--bg-canvas);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -38,4 +202,36 @@ code, pre, .font-mono {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+.app-dialog {
+  width: min(32rem, calc(100vw - 24px));
+  max-width: none;
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  border-radius: 12px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-modal);
+}
+.app-dialog::backdrop { background: var(--bg-overlay); }
+.app-dialog:has(> .incident-detail) { width: min(1050px, calc(100vw - 24px)); }
+.incident-detail .metric-chart { min-width: 0; }
+.app-dialog .card-modal { max-width: none; box-shadow: none; }
+body:has(.app-dialog[open]) { overflow: hidden; }
+.app-dialog.drawer { width: min(300px, 90vw); height: 100dvh; max-height: none; margin: 0; border-radius: 0 14px 14px 0; }
+.drawer nav button { width: 100%; padding: 11px 12px; display: flex; gap: 12px; align-items: center; border-radius: 8px; color: var(--text-secondary); font-weight: 500; }
+.drawer nav button:hover { background: var(--bg-inset); }
+.drawer nav button[aria-current] { background: var(--accent-soft); color: var(--accent-text); }
+.drawer nav b { color: var(--status-err); }
+.drawer nav svg { width: 18px; height: 18px; }
+@media (pointer: coarse) {
+  button:not(.node-name), input, select { min-height: 44px; min-width: 44px; }
+  input, select, textarea { font-size: 16px; }
+}
+@media (max-width: 600px) {
+  main select, main input { max-width: 100%; }
+  main h1 { font-size: 20px; overflow-wrap: anywhere; }
+  main form { min-width: 0; }
+  .app-dialog .card-modal { padding: 16px; }
 }

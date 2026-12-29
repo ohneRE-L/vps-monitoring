@@ -4,10 +4,10 @@ services:
     container_name: server-monitor-db
     environment:
       POSTGRES_USER: monitor
-      POSTGRES_PASSWORD: monitor_secret_password
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the monitor database}
       POSTGRES_DB: server_monitor
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro

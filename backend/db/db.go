@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
@@ -23,7 +24,7 @@ func Connect(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-func MigrateAndSeed(ctx context.Context, pool *pgxpool.Pool, migrationPath string) error {
+func MigrateAndSeed(ctx context.Context, pool *pgxpool.Pool, migrationPath string, cfg SeedConfig) error {
 	sqlBytes, err := os.ReadFile(migrationPath)
 	if err != nil {
 		return fmt.Errorf("read migration %s: %w", migrationPath, err)
@@ -87,72 +88,130 @@ func MigrateAndSeed(ctx context.Context, pool *pgxpool.Pool, migrationPath strin
 		}
 	}
 
-	// Seed Default Users if users table is empty
-	var userCount int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM users`).Scan(&userCount); err != nil {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
 		return err
 	}
-	if userCount == 0 {
-		seedUsers := []struct {
-			username string
-			password string
-			role     string
-		}{
-			{"admin", "admin123", "Administrator"},
-			{"operator", "operator123", "Operator"},
-			{"viewer", "viewer123", "Viewer"},
+	defer tx.Rollback(ctx)
+	var empty bool
+	if err = tx.QueryRow(ctx, "SELECT NOT EXISTS(SELECT 1 FROM users)").Scan(&empty); err != nil {
+		return err
+	}
+	if empty {
+		users := DemoAccounts
+		if !cfg.Demo {
+			users = []Account{{"admin", cfg.AdminPassword, "Administrator"}}
 		}
-		for _, u := range seedUsers {
-			hash, err := bcrypt.GenerateFromPassword([]byte(u.password), bcrypt.DefaultCost)
+		for _, u := range users {
+			hash, err := passwordHash(u.Password, cfg.Demo)
 			if err != nil {
 				return err
 			}
-			_, err = pool.Exec(ctx, `
-				INSERT INTO users (username, password_hash, role_id)
-				SELECT $1, $2, id FROM roles WHERE name = $3
-				ON CONFLICT (username) DO NOTHING
-			`, u.username, string(hash), u.role)
+			if _, err = tx.Exec(ctx, `INSERT INTO users (username,password_hash,role_id)
+       SELECT $1,$2,id FROM roles WHERE name=$3`, u.Username, hash, u.Role); err != nil {
+				return err
+			}
+		}
+	} else if !cfg.Demo {
+		// Upgrade only the original admin password. Never overwrite a custom password.
+		var hash string
+		if err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT password_hash FROM users WHERE username='admin'),'')`).Scan(&hash); err != nil {
+			return err
+		}
+		if bcrypt.CompareHashAndPassword([]byte(hash), []byte(DemoAccounts[0].Password)) == nil {
+			replacement, err := passwordHash(cfg.AdminPassword, false)
 			if err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, "UPDATE users SET password_hash=$1 WHERE username='admin' AND password_hash=$2", replacement, hash); err != nil {
 				return err
 			}
 		}
 	}
-
-	// Seed initial local server + agent if servers table is empty
-	var srvCount int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM servers`).Scan(&srvCount); err != nil {
+	dbAddr := pool.Config().ConnConfig
+	if cfg.LocalToken != "" {
+		var id int
+		if err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT server_id FROM agents WHERE agent_uid='vps-local-01'),0)`).Scan(&id); err != nil {
+			return err
+		}
+		if id == 0 {
+			if err = tx.QueryRow(ctx, `INSERT INTO servers (name,hostname,ip_address,os_name,status)
+         VALUES ('VPS-01 (Local)','localhost','127.0.0.1','Linux / Host','offline') RETURNING id`).Scan(&id); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `INSERT INTO agents(server_id,agent_uid,token_hash,version)
+          VALUES($1,'vps-local-01',$2,'1.0.0')`, id, HashToken(cfg.LocalToken)); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `INSERT INTO checks(server_id,check_type,target,port,managed_key)
+       VALUES ($1,'tcp',$2,$3,'database'),($1,'http',$4,$5,'health')`, id, dbAddr.Host, int(dbAddr.Port), cfg.HealthURL, cfg.Port); err != nil {
+				return err
+			}
+		} else if !cfg.Demo {
+			if _, err = tx.Exec(ctx, `UPDATE agents SET token_hash=$1 WHERE server_id=$2 AND token_hash=$3`,
+				HashToken(cfg.LocalToken), id, HashToken(DemoToken)); err != nil {
+				return err
+			}
+		}
+	}
+	// Match only the original probes on the built-in agent. A deleted check stays deleted.
+	for _, probe := range []struct {
+		key, kind, oldTarget, target string
+		oldPort, port                int
+	}{
+		{"health", "http", "http://127.0.0.1:8080/api/health", cfg.HealthURL, 8080, cfg.Port},
+		{"database", "tcp", "127.0.0.1", dbAddr.Host, 5432, int(dbAddr.Port)},
+	} {
+		if _, err = tx.Exec(ctx, `UPDATE checks SET managed_key=$1 WHERE id=(
+			SELECT min(c.id) FROM checks c JOIN agents a ON a.server_id=c.server_id
+			WHERE a.agent_uid='vps-local-01' AND c.check_type=$2 AND c.target=$3 AND c.port=$4
+			  AND c.managed_key IS NULL
+			  AND NOT EXISTS(SELECT 1 FROM checks WHERE server_id=c.server_id AND managed_key=$1))`,
+			probe.key, probe.kind, probe.oldTarget, probe.oldPort); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE checks SET target=$2,port=$3,status='unknown',last_checked_at=NULL,error_message=''
+			WHERE managed_key=$1 AND (target<>$2 OR port<>$3)`, probe.key, probe.target, probe.port); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(ctx, `UPDATE agents SET is_connected=false WHERE is_connected; UPDATE servers SET status='offline' WHERE status<>'offline'`); err != nil {
 		return err
 	}
-	if srvCount == 0 {
-		var serverID int
-		err := pool.QueryRow(ctx, `
-			INSERT INTO servers (name, hostname, ip_address, os_name, status)
-			VALUES ('VPS-01 (Local)', 'localhost', '127.0.0.1', 'Linux / Host', 'offline')
-			RETURNING id
-		`).Scan(&serverID)
-		if err != nil {
-			return err
-		}
-		sum := sha256.Sum256([]byte("dev-agent-token"))
-		tokHash := hex.EncodeToString(sum[:])
-		_, err = pool.Exec(ctx, `
-			INSERT INTO agents (server_id, agent_uid, token_hash, version)
-			VALUES ($1, 'vps-local-01', $2, '1.0.0')
-		`, serverID, tokHash)
-		if err != nil {
-			return err
-		}
-		_, err = pool.Exec(ctx, `
-			INSERT INTO checks (server_id, check_type, target, port, status)
-			VALUES ($1, 'tcp', '127.0.0.1', 5432, 'unknown'),
-			       ($1, 'http', 'http://127.0.0.1:8080/api/health', 8080, 'unknown')
-		`, serverID)
-		if err != nil {
-			return err
+	return tx.Commit(ctx)
+}
+
+type SeedConfig struct {
+	Demo                                 bool
+	AdminPassword, LocalToken, HealthURL string
+	Port                                 int
+}
+
+type Account struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Role     string `json:"role"`
+}
+
+var DemoAccounts = []Account{{"admin", "admin123", "Administrator"}, {"operator", "operator123", "Operator"}, {"viewer", "viewer123", "Viewer"}}
+
+const DemoToken = "dev-agent-token"
+
+func IsDemoLogin(name, pw string) bool {
+	for _, u := range DemoAccounts {
+		if name == u.Username && pw == u.Password {
+			return true
 		}
 	}
+	return false
+}
 
-	return nil
+func passwordHash(password string, demo bool) (string, error) {
+	if !demo && (len(strings.TrimSpace(password)) < 12 || len(password) > 72) {
+		return "", fmt.Errorf("set INITIAL_ADMIN_PASSWORD (12–72 bytes) for first startup or to replace the demo password")
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	return string(hash), err
 }
 
 func HashToken(raw string) string {

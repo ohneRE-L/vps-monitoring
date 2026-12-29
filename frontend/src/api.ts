@@ -23,16 +23,23 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   }
 
   const res = await fetch(path, { ...init, headers });
-  const data = await res.json().catch(() => ({}));
+  const data = await res.json().catch(() => null);
+  if (res.status === 401 && token && getStoredToken() === token && path !== '/api/auth/login') {
+    setStoredToken(null);
+    window.dispatchEvent(new Event('session-expired'));
+  }
   if (!res.ok) {
-    const err = new Error(data.error || `HTTP ${res.status}`) as Error & {
+    const err = new Error(data?.error || `HTTP ${res.status}`) as Error & {
       status?: number;
       requires_confirmation?: boolean;
+      confirmation?: string;
     };
     err.status = res.status;
-    err.requires_confirmation = Boolean(data.requires_confirmation);
+    err.requires_confirmation = Boolean(data?.requires_confirmation);
+    err.confirmation = data?.confirmation;
     throw err;
   }
+  if (data === null && res.status !== 204) throw new Error('Сервер вернул некорректный ответ');
   return data as T;
 }
 

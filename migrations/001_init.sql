@@ -137,3 +137,68 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+CREATE TABLE IF NOT EXISTS gateway_settings (
+    singleton BOOLEAN PRIMARY KEY DEFAULT true CHECK (singleton),
+    telegram_token BYTEA NOT NULL,
+    telegram_chat_id TEXT NOT NULL,
+    smtp_host TEXT NOT NULL,
+    alert_email TEXT NOT NULL
+);
+ALTER TABLE metrics ADD COLUMN IF NOT EXISTS sample_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_metric_sample ON metrics(server_id,sample_id) WHERE sample_id IS NOT NULL;
+ALTER TABLE alerts ADD COLUMN IF NOT EXISTS acknowledged_by TEXT;
+ALTER TABLE alerts ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ;
+ALTER TABLE alerts ADD COLUMN IF NOT EXISTS snapshot JSONB;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS alert_id BIGINT REFERENCES alerts(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_audit_incident ON audit_logs(alert_id) WHERE alert_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS alert_rules (
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  metric TEXT NOT NULL CHECK (metric IN ('cpu','ram','disk')),
+  threshold DOUBLE PRECISION NOT NULL CHECK (threshold>0 AND threshold<=100),
+  recovery DOUBLE PRECISION NOT NULL CHECK (recovery>=0 AND recovery<=threshold),
+  delay_sec INTEGER NOT NULL CHECK (delay_sec BETWEEN 0 AND 3600),
+  PRIMARY KEY(server_id,metric)
+);
+
+-- Managed checks follow the listener when its port changes. Leave custom checks alone.
+ALTER TABLE checks ADD COLUMN IF NOT EXISTS managed_key text;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_managed_checks ON checks(server_id, managed_key);
+
+-- Earlier versions opened a new alert on every reminder. Retain the old rows
+-- as history and keep only the newest open incident for each rule.
+DO $$
+BEGIN
+ IF to_regclass('idx_open_incident') IS NULL THEN
+   UPDATE alerts SET status='resolved', resolved_at=now()
+    WHERE status='active' AND (rule_name='agent_online' OR rule_name IN ('check_http','check_tcp','check_service','check_icmp'));
+   WITH ranked AS (
+     SELECT id, row_number() OVER (PARTITION BY server_id,rule_name ORDER BY created_at DESC,id DESC) AS n
+     FROM alerts WHERE resolved_at IS NULL AND status<>'resolved'
+   )
+   UPDATE alerts SET status='resolved',resolved_at=now() WHERE id IN (SELECT id FROM ranked WHERE n>1);
+   CREATE UNIQUE INDEX idx_open_incident ON alerts(server_id,rule_name) WHERE resolved_at IS NULL AND status<>'resolved';
+ END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS alert_events (
+ id BIGSERIAL PRIMARY KEY,
+ alert_id BIGINT NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ message TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alert_events_time ON alert_events(alert_id, created_at DESC);
+ALTER TABLE file_transfers ADD COLUMN IF NOT EXISTS bytes_transferred BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE file_transfers ALTER COLUMN status TYPE VARCHAR(24);
+ALTER TABLE file_transfers ADD COLUMN IF NOT EXISTS entry_type VARCHAR(8) NOT NULL DEFAULT 'file';
+ALTER TABLE file_transfers ADD COLUMN IF NOT EXISTS replace_existing BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE file_transfers ADD COLUMN IF NOT EXISTS approved_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE file_transfers ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+ALTER TABLE file_transfers ADD COLUMN IF NOT EXISTS rejected_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE file_transfers ADD COLUMN IF NOT EXISTS rejection_reason TEXT NOT NULL DEFAULT '';

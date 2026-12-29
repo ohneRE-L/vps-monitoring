@@ -15,6 +15,7 @@ export interface ProcessInfo {
 }
 
 export interface DiskPartition {
+  free_bytes?: number;
   mountpoint: string;
   used_gb: number;
   total_gb: number;
@@ -22,6 +23,11 @@ export interface DiskPartition {
 }
 
 export interface TelemetryPayload {
+  agent_cpu_percent?: number;
+  agent_mem_mb?: number;
+  buffered_samples?: number;
+  dropped_samples?: number;
+  mem_available_mb?: number;
   server_id?: number;
   timestamp: string;
   cpu_percent: number;
@@ -68,6 +74,16 @@ export interface ServerNode {
 }
 
 export interface MetricPoint {
+  sample_count?: number;
+  last_recorded_at?: string;
+  range_end?: string;
+  bucket_seconds?: number;
+  cpu_peak?: number;
+  mem_peak?: number;
+  disk_peak?: number;
+  net_peak?: number;
+  disk_io_peak?: number;
+  load_peak?: number;
   cpu_percent: number;
   load_avg_1: number;
   mem_used_mb: number;
@@ -94,6 +110,7 @@ export interface NetworkCheck {
 }
 
 export interface AlertItem {
+  event_count?: number;
   id: number;
   server_id: number;
   server_name: string;
@@ -123,13 +140,21 @@ export interface FileTransferItem {
   target_server_name: string;
   source_path: string;
   target_path: string;
+  entry_type?: 'file' | 'dir';
+  replace_existing?: boolean;
   file_size: number;
+  bytes_transferred?: number;
   sha256: string;
   mode: string;
-  status: 'pending' | 'transferring' | 'completed' | 'failed';
+  status: 'awaiting_approval' | 'pending' | 'transferring' | 'completed' | 'failed' | 'rejected';
   error_message: string;
+  rejection_reason?: string;
+  initiated_by?: number | null;
+  requested_by_name?: string;
+  approved_by_name?: string;
   created_at: string;
   completed_at: string | null;
+  approved_at?: string | null;
 }
 
 export interface UserItem {
@@ -145,9 +170,53 @@ export interface AuditLogItem {
   id: number;
   username: string;
   action: string;
+  target_server_id?: number | null;
   target_name: string;
   details: string;
-  result: 'success' | 'denied' | 'error';
+  result: 'success' | 'denied' | 'error' | 'started';
   ip_address: string;
+  alert_id?: number | null;
   created_at: string;
 }
+
+export interface AuditPage {
+  items: AuditLogItem[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface AvailabilityOutage {
+  id: number;
+  started_at: string;
+  ended_at: string | null;
+  duration_sec: number;
+  message: string;
+}
+
+export interface AvailabilityReport {
+  days: number;
+  window_start: string;
+  window_end: string;
+  uptime_percent: number;
+  downtime_sec: number;
+  longest_outage_sec: number;
+  outage_count: number;
+  check_outage_count: number;
+  outages: AvailabilityOutage[];
+}
+
+export interface AlertPage {
+  total: number;
+  items: AlertItem[];
+  page: number;
+  page_size: number;
+}
+
+export interface PublicConfig {
+  port?: number;
+  demo_accounts?: { username: string; password: string; role: UserRole }[];
+}
+
+export const statusLabels = { online: 'В норме', warning: 'Предупреждение', offline: 'Нет связи' };
+export const roleLabels = { Administrator: 'Администратор', Operator: 'Оператор', Viewer: 'Наблюдатель' };
