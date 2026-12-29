@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -25,6 +26,10 @@ type AgentClient struct {
 	wakeup     chan struct{}
 	retry      *shared.TelemetryPayload
 	dropped    uint64
+	// Retain the last receiver outcomes for cancellation retries after reconnect.
+	receivedMu sync.Mutex
+	received   [64]shared.P2PStatusUpdate
+	nextResult int
 }
 
 func NewAgentClient(serverURL, agentUID, agentToken, listenIP string, interval time.Duration) *AgentClient {
@@ -151,7 +156,14 @@ func (a *AgentClient) connectAndServe(ctx context.Context) error {
 				}
 				continue
 			}
-			go a.handleServerMessage(env)
+			// Register transfers in WebSocket order so a following cancellation
+			// cannot race ahead of the worker that handles the transfer.
+			switch env.Type {
+			case shared.MsgP2PListen, shared.MsgP2PSend, shared.MsgP2PCancel:
+				a.handleServerMessage(env)
+			default:
+				go a.handleServerMessage(env)
+			}
 		}
 	}()
 
@@ -264,6 +276,10 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 			return
 		}
 		ready := StartP2PReceiver(req, a.listenIP, func(st shared.P2PStatusUpdate) {
+			a.receivedMu.Lock()
+			a.received[a.nextResult] = st
+			a.nextResult = (a.nextResult + 1) % len(a.received)
+			a.receivedMu.Unlock()
 			a.sendNonBlocking(shared.Envelope{
 				Type:    shared.MsgP2PStatus,
 				Payload: st,
@@ -280,12 +296,16 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 		if err := json.Unmarshal(b, &req); err != nil {
 			return
 		}
-		ExecuteP2PSend(req, func(st shared.P2PStatusUpdate) {
-			a.sendNonBlocking(shared.Envelope{
-				Type:    shared.MsgP2PStatus,
-				Payload: st,
+		ctx, done := registerP2P("send", req.TransferID)
+		go func() {
+			defer done()
+			executeP2PSend(ctx, req, func(st shared.P2PStatusUpdate) {
+				a.sendNonBlocking(shared.Envelope{
+					Type:    shared.MsgP2PStatus,
+					Payload: st,
+				})
 			})
-		})
+		}()
 
 	case shared.MsgP2PCancel:
 		var req shared.P2PCancelRequest
@@ -293,5 +313,13 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 			return
 		}
 		CancelP2P(req.TransferID)
+		a.receivedMu.Lock()
+		defer a.receivedMu.Unlock()
+		for _, st := range a.received {
+			if st.TransferID == req.TransferID && st.Status != "" {
+				a.sendNonBlocking(shared.Envelope{Type: shared.MsgP2PStatus, Payload: st})
+				break
+			}
+		}
 	}
 }

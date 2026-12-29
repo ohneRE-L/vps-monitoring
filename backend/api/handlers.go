@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -23,6 +24,7 @@ import (
 )
 
 type Server struct {
+	transferLocks [64]sync.Mutex
 	confirmations confirmations
 	pool          *pgxpool.Pool
 	hub           *ws.AgentHub
@@ -546,9 +548,11 @@ func (s *Server) HandleListTransfers(w http.ResponseWriter, r *http.Request) {
 		SELECT ft.id, ft.source_server_id, s1.name, ft.target_server_id, s2.name,
 		       ft.source_path, ft.target_path, ft.entry_type, ft.replace_existing,
 		       ft.file_size, ft.bytes_transferred, ft.sha256, ft.mode,
-		       ft.status, ft.error_message, ft.rejection_reason,
+		       CASE WHEN ft.status='cancel_requested' AND ft.cancel_requested_at < now()-interval '60 seconds'
+		            THEN 'cancel_unknown' ELSE ft.status END,
+		       ft.error_message, ft.rejection_reason,
 		       ft.initiated_by, COALESCE(u1.username, ''), COALESCE(u2.username, ''),
-		       ft.created_at, ft.completed_at, ft.approved_at
+		       ft.created_at, ft.completed_at, ft.approved_at, ft.cancel_requested_at IS NOT NULL
 		FROM file_transfers ft
 		JOIN servers s1 ON s1.id = ft.source_server_id
 		JOIN servers s2 ON s2.id = ft.target_server_id
@@ -567,7 +571,7 @@ func (s *Server) HandleListTransfers(w http.ResponseWriter, r *http.Request) {
 		var tid, fileSize, bytesTransferred int64
 		var srcID, dstID int
 		var initiatedBy *int
-		var replaceExisting bool
+		var replaceExisting, cancelRequested bool
 		var srcName, dstName, srcPath, dstPath, entryType, sha, mode, status, errMsg, rejReason, reqBy, appBy string
 		var createdAt time.Time
 		var completedAt, approvedAt *time.Time
@@ -577,7 +581,7 @@ func (s *Server) HandleListTransfers(w http.ResponseWriter, r *http.Request) {
 			&fileSize, &bytesTransferred, &sha, &mode,
 			&status, &errMsg, &rejReason,
 			&initiatedBy, &reqBy, &appBy,
-			&createdAt, &completedAt, &approvedAt,
+			&createdAt, &completedAt, &approvedAt, &cancelRequested,
 		); err != nil {
 			continue
 		}
@@ -604,6 +608,7 @@ func (s *Server) HandleListTransfers(w http.ResponseWriter, r *http.Request) {
 			"created_at":         createdAt,
 			"completed_at":       completedAt,
 			"approved_at":        approvedAt,
+			"cancel_requested":   cancelRequested,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -616,6 +621,9 @@ func (s *Server) HandleCancelTransfer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid transfer id")
 		return
 	}
+	lock := &s.transferLocks[id%int64(len(s.transferLocks))]
+	lock.Lock()
+	defer lock.Unlock()
 	var srcID, dstID int
 	var prevStatus string
 	var initiatedBy *int
@@ -632,34 +640,81 @@ func (s *Server) HandleCancelTransfer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "Недостаточно прав для отмены этой передачи")
 		return
 	}
-	tag, err := s.pool.Exec(r.Context(), `
-		UPDATE file_transfers
-		SET status='failed', error_message='Отменено пользователем', completed_at=now()
-		WHERE id=$1 AND status IN ('awaiting_approval','pending','transferring')
-	`, id)
-	if err != nil || tag.RowsAffected() == 0 {
-		writeErr(w, http.StatusConflict, "Передача уже завершена")
+	// Under the dispatch lock, pending means the sender has not been started.
+	// Once dispatched, only the receiver can confirm whether it published the file.
+	ctx := context.WithoutCancel(r.Context())
+	status, result := "cancelled", "success"
+	if prevStatus == "transferring" {
+		status, result = "cancel_requested", "started"
+	}
+	tag, err := s.pool.Exec(ctx, `
+		WITH changed AS (
+			UPDATE file_transfers SET status=$2::text, cancel_requested_at=now(),
+				completed_at=CASE WHEN $2='cancelled' THEN now() END
+			WHERE id=$1 AND status=$3 AND status IN ('awaiting_approval','pending','transferring')
+			RETURNING id, source_server_id
+		)
+		INSERT INTO audit_logs(user_id, username, action, target_server_id, details, result, ip_address)
+		SELECT $4, $5, 'p2p_cancel', source_server_id, '№'||id, $6, $7 FROM changed
+	`, id, status, prevStatus, u.UserID, u.Username, result, auth.ClientIP(r))
+	if err != nil {
+		log.Printf("[p2p] cancel %d: %v", id, err)
+		writeErr(w, 500, "Ошибка отмены передачи")
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		writeErr(w, http.StatusConflict, "Передача завершена или отмена уже запрошена")
 		return
 	}
 	if prevStatus != "awaiting_approval" {
 		env := shared.Envelope{Type: shared.MsgP2PCancel, Payload: shared.P2PCancelRequest{TransferID: id}}
 		_ = s.hub.SendOneWay(srcID, env)
-		_ = s.hub.SendOneWay(dstID, env)
+		if err := s.hub.SendOneWay(dstID, env); err != nil && status == "cancel_requested" {
+			if _, err := s.pool.Exec(ctx, `UPDATE file_transfers SET status='cancel_unknown' WHERE id=$1 AND status='cancel_requested'`, id); err != nil {
+				log.Printf("[p2p] save unconfirmed cancellation %d: %v", id, err)
+			}
+			status = "cancel_unknown"
+		}
 	}
-	s.audit(r.Context(), &u.UserID, u.Username, "p2p_cancel", &srcID, "", fmt.Sprintf("№%d", id), "success", auth.ClientIP(r))
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	if prevStatus == "transferring" {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": status})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
 }
 
-func (s *Server) dispatchTransfer(w http.ResponseWriter, r *http.Request, transferID int64, srcID, dstID int, srcPath, dstPath string, allowAny, replace bool, confirmation string, deleteOnExists bool) bool {
-	if !s.demo && (!s.hub.SupportsP2PDir(srcID) || !s.hub.SupportsP2PDir(dstID)) {
-		msg := "Обновите оба агента до версии 1.3 для передачи файлов и директорий"
-		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status='failed', error_message=$2, completed_at=now() WHERE id=$1 AND status IN ('pending','awaiting_approval')`, transferID, msg)
-		writeErr(w, http.StatusBadGateway, msg)
+func transferOperation(id int64, srcID int, srcPath, dstPath string) string {
+	return fmt.Sprintf("p2p:%d:%d:%q:%q", id, srcID, srcPath, dstPath)
+}
+
+func (s *Server) dispatchTransfer(w http.ResponseWriter, r *http.Request, transferID int64, srcID, dstID int, srcPath, dstPath string, replace, approval bool) bool {
+	ctx := context.WithoutCancel(r.Context())
+	fail := func(message string) bool {
+		u := auth.UserFromContext(r.Context())
+		tag, err := s.pool.Exec(ctx, `
+			WITH changed AS (
+				UPDATE file_transfers SET status='failed', error_message=$2, completed_at=now()
+				WHERE id=$1 AND status IN ('pending','transferring')
+				RETURNING id, source_server_id
+			)
+			INSERT INTO audit_logs(user_id, username, action, target_server_id, details, result, ip_address)
+			SELECT $3, $4, 'p2p_transfer', source_server_id, '№'||id||' · '||$2, 'error', $5 FROM changed
+		`, transferID, message, u.UserID, u.Username, auth.ClientIP(r))
+		switch {
+		case err != nil:
+			writeErr(w, 500, "Не удалось обновить статус передачи")
+		case tag.RowsAffected() == 0:
+			writeErr(w, 409, "Передача уже завершена или отменена")
+		default:
+			writeErr(w, 502, message)
+		}
 		return false
 	}
-	operation := fmt.Sprintf("p2p:%d:%q:%q", srcID, srcPath, dstPath)
-	if replace && !s.confirmations.check(w, r, dstID, operation, confirmation) {
-		return false
+	if !s.hub.IsConnected(srcID) || !s.hub.IsConnected(dstID) {
+		return fail("Для передачи оба агента должны быть подключены")
+	}
+	if !s.demo && (!s.hub.SupportsP2PDir(srcID) || !s.hub.SupportsP2PDir(dstID)) {
+		return fail("Обновите оба агента до версии 1.3 для передачи файлов и директорий")
 	}
 	sessionToken := randHex(24)
 	listenResp, err := s.hub.SendRequest(r.Context(), dstID, shared.Envelope{
@@ -668,29 +723,62 @@ func (s *Server) dispatchTransfer(w http.ResponseWriter, r *http.Request, transf
 			TransferID:   transferID,
 			TargetPath:   dstPath,
 			Replace:      replace,
-			AllowAnyPath: allowAny,
+			AllowAnyPath: true,
 			Token:        sessionToken,
 		},
 	}, 10*time.Second)
+	// Do not hold the lock while waiting for the listener. Cancellation can
+	// finish immediately, even when the receiver is slow or disconnected.
+	lock := &s.transferLocks[transferID%int64(len(s.transferLocks))]
+	lock.Lock()
+	defer lock.Unlock()
+	cancelReceiver := func() {
+		_ = s.hub.SendOneWay(dstID, shared.Envelope{Type: shared.MsgP2PCancel, Payload: shared.P2PCancelRequest{TransferID: transferID}})
+	}
 	if err != nil {
-		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status='failed', error_message=$2, completed_at=now() WHERE id=$1`, transferID, err.Error())
-		writeErr(w, http.StatusBadGateway, "target agent unreachable: "+err.Error())
-		return false
+		cancelReceiver()
+		return fail("target agent unreachable: " + err.Error())
 	}
 	var ready shared.P2PListenReady
 	if !decodeAgentResponse(listenResp, shared.MsgP2PListenReady, &ready) || ready.TransferID != transferID {
 		ready.Error = "Некорректный ответ приёмника"
 	}
 	if ready.Exists && !replace {
-		if deleteOnExists {
-			_, _ = s.pool.Exec(r.Context(), `DELETE FROM file_transfers WHERE id=$1 AND status='pending'`, transferID)
+		// Restore the operator's request, or discard the provisional direct
+		// request. A cancelled row must stay terminal in both cases.
+		query := `DELETE FROM file_transfers WHERE id=$1 AND status='pending'`
+		var operationID int64
+		if approval {
+			query = `UPDATE file_transfers SET status='awaiting_approval',approved_by=NULL,approved_at=NULL WHERE id=$1 AND status='pending'`
+			operationID = transferID
 		}
-		s.confirmations.check(w, r, dstID, operation, "")
+		tag, err := s.pool.Exec(ctx, query, transferID)
+		if err != nil {
+			writeErr(w, 500, "Не удалось обновить статус передачи")
+			return false
+		}
+		if tag.RowsAffected() == 0 {
+			writeErr(w, 409, "Передача уже завершена или отменена")
+			return false
+		}
+		s.confirmations.check(w, r, dstID, transferOperation(operationID, srcID, srcPath, dstPath), "")
 		return false
 	}
 	if ready.Error != "" {
-		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status='failed', error_message=$2, completed_at=now() WHERE id=$1`, transferID, ready.Error)
-		writeErr(w, http.StatusBadGateway, ready.Error)
+		return fail(ready.Error)
+	}
+	if r.Context().Err() != nil {
+		cancelReceiver()
+		return fail("Запрос прерван")
+	}
+	tag, err := s.pool.Exec(ctx, `UPDATE file_transfers SET status='transferring' WHERE id=$1 AND status='pending'`, transferID)
+	if err != nil || tag.RowsAffected() == 0 {
+		cancelReceiver()
+		if err != nil {
+			writeErr(w, 500, "Не удалось обновить статус передачи")
+		} else {
+			writeErr(w, 409, "Передача уже завершена или отменена")
+		}
 		return false
 	}
 	if err := s.hub.SendOneWay(srcID, shared.Envelope{
@@ -699,14 +787,13 @@ func (s *Server) dispatchTransfer(w http.ResponseWriter, r *http.Request, transf
 			TransferID:   transferID,
 			SourcePath:   srcPath,
 			TargetAddr:   ready.ListenAddr,
-			AllowAnyPath: allowAny,
+			AllowAnyPath: true,
 			Token:        sessionToken,
 			CertSHA256:   ready.CertSHA256,
 		},
 	}); err != nil {
-		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status='failed', error_message=$2, completed_at=now() WHERE id=$1`, transferID, err.Error())
-		writeErr(w, http.StatusBadGateway, "source agent unreachable: "+err.Error())
-		return false
+		cancelReceiver()
+		return fail("source agent unreachable: " + err.Error())
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"transfer_id": transferID,
@@ -760,6 +847,9 @@ func (s *Server) HandleStartTransfer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	replace := req.Replace || req.Confirmation != ""
+	if replace && !s.confirmations.check(w, r, req.TargetServerID, transferOperation(0, req.SourceServerID, srcPath, dstPath), req.Confirmation) {
+		return
+	}
 	var transferID int64
 	err := s.pool.QueryRow(r.Context(), `
 		INSERT INTO file_transfers (source_server_id, target_server_id, source_path, target_path, replace_existing, mode, status, initiated_by, approved_by, approved_at)
@@ -770,7 +860,7 @@ func (s *Server) HandleStartTransfer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !s.dispatchTransfer(w, r, transferID, req.SourceServerID, req.TargetServerID, srcPath, dstPath, true, replace, req.Confirmation, true) {
+	if !s.dispatchTransfer(w, r, transferID, req.SourceServerID, req.TargetServerID, srcPath, dstPath, replace, false) {
 		return
 	}
 	s.audit(r.Context(), &u.UserID, u.Username, "p2p_transfer", &req.SourceServerID, "",
@@ -810,7 +900,7 @@ func (s *Server) HandleApproveTransfer(w http.ResponseWriter, r *http.Request) {
 		replace = *req.Replace || req.Confirmation != ""
 	}
 	// Mark approved only when dispatching actually proceeds past confirmation.
-	operation := fmt.Sprintf("p2p:%d:%q:%q", srcID, srcPath, dstPath)
+	operation := transferOperation(id, srcID, srcPath, dstPath)
 	if replace && !s.confirmations.check(w, r, dstID, operation, req.Confirmation) {
 		return
 	}
@@ -823,10 +913,7 @@ func (s *Server) HandleApproveTransfer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "Запрос уже обработан")
 		return
 	}
-	// Confirmation already validated above when replace=true.
-	if !s.dispatchTransfer(w, r, id, srcID, dstID, srcPath, dstPath, true, replace, "", false) {
-		// If receiver reported Exists and asked for confirmation, return transfer to awaiting_approval.
-		_, _ = s.pool.Exec(r.Context(), `UPDATE file_transfers SET status='awaiting_approval', approved_by=NULL, approved_at=NULL WHERE id=$1 AND status='pending'`, id)
+	if !s.dispatchTransfer(w, r, id, srcID, dstID, srcPath, dstPath, replace, true) {
 		return
 	}
 	s.audit(r.Context(), &u.UserID, u.Username, "p2p_approve", &srcID, "",

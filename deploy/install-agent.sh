@@ -54,7 +54,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
 fi
 
 # Interactive fallback when run without required flags in a terminal
-if { [ -z "$SERVER_URL" ] || [ -z "$AGENT_UID" ] || [ -z "$AGENT_TOKEN" ]; } && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+if { [ -z "$SERVER_URL" ] || [ -z "$AGENT_UID" ] || [ -z "$AGENT_TOKEN" ]; } && ( : </dev/tty ) 2>/dev/null; then
   if [ -z "$SERVER_URL" ]; then
     printf 'Server WebSocket URL (e.g. wss://monitor.example.com/ws/agent): ' > /dev/tty
     IFS= read -r SERVER_URL < /dev/tty || true
@@ -69,7 +69,8 @@ if { [ -z "$SERVER_URL" ] || [ -z "$AGENT_UID" ] || [ -z "$AGENT_TOKEN" ]; } && 
     printf '\n' > /dev/tty
   fi
   if [ -z "$LISTEN_IP" ]; then
-    DEF_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    DEF_IP="$(sed -nE 's/^[[:space:]]*AGENT_LISTEN_IP[[:space:]]*=(.*)$/\1/p' /etc/server-agent/agent.env 2>/dev/null | tail -n 1 || true)"
+    if [ -z "$DEF_IP" ]; then DEF_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"; fi
     printf 'Listen IP for P2P [%s]: ' "$DEF_IP" > /dev/tty
     IFS= read -r LISTEN_IP < /dev/tty || true
     LISTEN_IP="${LISTEN_IP:-$DEF_IP}"
@@ -78,6 +79,11 @@ fi
 
 if [ -z "$SERVER_URL" ] || [ -z "$AGENT_UID" ] || [ -z "$AGENT_TOKEN" ]; then
   echo "Error: -s (server URL), -u (agent UID), and -t (agent token) are required."
+  exit 1
+fi
+
+if [[ "$SERVER_URL$AGENT_UID$AGENT_TOKEN$LISTEN_IP" == *$'\n'* || "$SERVER_URL$AGENT_UID$AGENT_TOKEN$LISTEN_IP" == *$'\r'* ]]; then
+  echo "Agent settings must be single-line values." >&2
   exit 1
 fi
 
@@ -98,13 +104,16 @@ mv /usr/local/bin/server-agent.tmp /usr/local/bin/server-agent
 echo "[2/4] Writing /etc/server-agent/agent.env..."
 install -d -m 0700 /etc/server-agent
 umask 077
-cat > /etc/server-agent/agent.env <<EOF
-SERVER_URL=${SERVER_URL}
-AGENT_UID=${AGENT_UID}
-AGENT_TOKEN=${AGENT_TOKEN}
-AGENT_LISTEN_IP=${LISTEN_IP}
-EOF
-chmod 0600 /etc/server-agent/agent.env
+agent_env=/etc/server-agent/agent.env
+tmp="$(mktemp /etc/server-agent/.agent.env.XXXXXX)"
+if [ -f "$agent_env" ]; then
+  sed -E '/^[[:space:]]*(SERVER_URL|AGENT_UID|AGENT_TOKEN|AGENT_LISTEN_IP)[[:space:]]*=/d' "$agent_env" > "$tmp"
+  if [ -z "$LISTEN_IP" ]; then
+    LISTEN_IP="$(sed -nE 's/^[[:space:]]*AGENT_LISTEN_IP[[:space:]]*=(.*)$/\1/p' "$agent_env" | tail -n 1)"
+  fi
+fi
+printf '%s\n' "SERVER_URL=$SERVER_URL" "AGENT_UID=$AGENT_UID" "AGENT_TOKEN=$AGENT_TOKEN" "AGENT_LISTEN_IP=$LISTEN_IP" >> "$tmp"
+mv -f "$tmp" "$agent_env"
 
 echo "[3/4] Installing systemd unit /etc/systemd/system/server-agent.service..."
 cat > /etc/systemd/system/server-agent.service <<'EOF'

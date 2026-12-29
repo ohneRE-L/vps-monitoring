@@ -125,7 +125,42 @@ func (s *Server) HandleAvailability(w http.ResponseWriter, r *http.Request) {
 	if createdAt.After(start) {
 		start = createdAt.UTC()
 	}
-	windowSec := math.Max(1, now.Sub(start).Seconds())
+	// A sample confirms up to one heartbeat timeout. Missing measurements
+	// are unknown unless an offline incident covers the gap.
+	var checkOutages int
+	var observedSec, downtimeSec, longestSec float64
+	err = s.pool.QueryRow(r.Context(), `
+		WITH offline AS (
+			SELECT tstzrange(greatest(created_at, $2), least(coalesce(resolved_at, $3), $3)) AS span
+			FROM alerts WHERE server_id=$1 AND rule_name='agent_offline'
+			  AND created_at < $3 AND coalesce(resolved_at, $3) > greatest(created_at, $2)
+		), observed AS (
+			SELECT span FROM offline
+			UNION ALL
+			SELECT tstzrange(recorded_at, least(recorded_at + interval '30 seconds', $3))
+			FROM metrics WHERE server_id=$1 AND recorded_at >= $2 AND recorded_at < $3
+		), outages AS (
+			SELECT extract(epoch FROM upper(span)-lower(span)) AS seconds
+			FROM unnest((SELECT range_agg(span) FROM offline)) AS span
+		)
+		SELECT (SELECT count(*) FROM alerts WHERE server_id=$1 AND starts_with(rule_name, 'check_')
+		          AND created_at <= $3 AND coalesce(resolved_at, $3) >= $2),
+		       (SELECT coalesce(sum(extract(epoch FROM upper(span)-lower(span))), 0)
+		          FROM unnest((SELECT range_agg(span) FROM observed)) AS span),
+		       coalesce(sum(seconds), 0), coalesce(max(seconds), 0)
+		FROM outages
+	`, id, start, now).Scan(&checkOutages, &observedSec, &downtimeSec, &longestSec)
+	if err != nil {
+		writeErr(w, 500, "Ошибка расчёта доступности")
+		return
+	}
+	var uptime, downtime, longest any
+	if observedSec > 0 {
+		uptime = math.Round(10000*(1-downtimeSec/observedSec)) / 100
+		downtime = int64(math.Round(downtimeSec))
+		longest = int64(math.Round(longestSec))
+	}
+	unknownSec := int64(math.Round(math.Max(0, now.Sub(start).Seconds()-observedSec)))
 
 	type outage struct {
 		ID          int64      `json:"id"`
@@ -138,7 +173,7 @@ func (s *Server) HandleAvailability(w http.ResponseWriter, r *http.Request) {
 		SELECT id, created_at, resolved_at, message
 		FROM alerts
 		WHERE server_id=$1 AND rule_name='agent_offline'
-		  AND created_at <= $3 AND COALESCE(resolved_at, $3) >= $2
+		  AND created_at < $3 AND COALESCE(resolved_at, $3) > greatest(created_at, $2)
 		ORDER BY created_at ASC
 	`, id, start, now)
 	if err != nil {
@@ -148,13 +183,11 @@ func (s *Server) HandleAvailability(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	var outages []outage
-	var downtimeSec, longestSec float64
-	var mergedStart, mergedEnd time.Time
-	hasMerged := false
 	for rows.Next() {
 		var o outage
 		if err := rows.Scan(&o.ID, &o.StartedAt, &o.EndedAt, &o.Message); err != nil {
-			continue
+			writeErr(w, 500, "Ошибка чтения инцидентов")
+			return
 		}
 		cs := o.StartedAt.UTC()
 		if cs.Before(start) {
@@ -169,39 +202,12 @@ func (s *Server) HandleAvailability(w http.ResponseWriter, r *http.Request) {
 		}
 		dur := ce.Sub(cs).Seconds()
 		o.DurationSec = int64(math.Round(dur))
-		if dur > longestSec {
-			longestSec = dur
-		}
 		outages = append(outages, o)
-		if !hasMerged {
-			mergedStart, mergedEnd, hasMerged = cs, ce, true
-		} else if !cs.After(mergedEnd) {
-			if ce.After(mergedEnd) {
-				mergedEnd = ce
-			}
-		} else {
-			downtimeSec += mergedEnd.Sub(mergedStart).Seconds()
-			mergedStart, mergedEnd = cs, ce
-		}
 	}
 	if err := rows.Err(); err != nil {
 		writeErr(w, 500, "Ошибка чтения инцидентов")
 		return
 	}
-	if hasMerged {
-		downtimeSec += mergedEnd.Sub(mergedStart).Seconds()
-	}
-	if downtimeSec > windowSec {
-		downtimeSec = windowSec
-	}
-	var checkOutages int
-	_ = s.pool.QueryRow(r.Context(), `
-		SELECT count(*) FROM alerts
-		WHERE server_id=$1 AND rule_name LIKE 'check_%'
-		  AND created_at <= $3 AND COALESCE(resolved_at, $3) >= $2
-	`, id, start, now).Scan(&checkOutages)
-
-	uptime := math.Round(10000*(1-downtimeSec/windowSec)) / 100
 	recent := make([]outage, 0, min(20, len(outages)))
 	for i := len(outages) - 1; i >= 0 && len(recent) < 20; i-- {
 		recent = append(recent, outages[i])
@@ -211,8 +217,9 @@ func (s *Server) HandleAvailability(w http.ResponseWriter, r *http.Request) {
 		"window_start":       start,
 		"window_end":         now,
 		"uptime_percent":     uptime,
-		"downtime_sec":       int64(math.Round(downtimeSec)),
-		"longest_outage_sec": int64(math.Round(longestSec)),
+		"unknown_sec":        unknownSec,
+		"downtime_sec":       downtime,
+		"longest_outage_sec": longest,
 		"outage_count":       len(outages),
 		"check_outage_count": checkOutages,
 		"outages":            recent,

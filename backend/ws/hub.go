@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"server-monitor/backend/auth"
@@ -285,6 +286,9 @@ func (h *AgentHub) HandleWS() http.HandlerFunc {
 		h.latestMu.Unlock()
 		_, _ = h.pool.Exec(context.Background(), `UPDATE agents SET is_connected=true WHERE server_id=$1`, serverID)
 		h.RefreshStatus(context.Background(), serverID)
+		// The receiver may have committed while its WebSocket was disconnected.
+		// Ask it to finish or replay the outcome of an outstanding cancellation.
+		h.retryCancellations(r.Context(), ac)
 
 		log.Printf("[ws] agent connected: uid=%s server=%s (id=%d)", uid, serverName, serverID)
 
@@ -308,11 +312,13 @@ func (h *AgentHub) HandleWS() http.HandlerFunc {
 			h.latestMu.Lock()
 			delete(h.latest, serverID)
 			h.latestMu.Unlock()
-			h.RefreshStatus(context.Background(), serverID)
+			_, _ = h.pool.Exec(context.Background(), `UPDATE file_transfers SET status='cancel_unknown'
+				WHERE target_server_id=$1 AND status='cancel_requested'`, serverID)
 			if h.onAlert != nil {
 				h.onAlert(context.Background(), serverID, "agent_offline", "critical", 0, 1,
 					fmt.Sprintf("%s: нет связи с агентом", serverName), true)
 			}
+			h.RefreshStatus(context.Background(), serverID)
 			log.Printf("[ws] agent disconnected: uid=%s server=%s", uid, serverName)
 		}()
 
@@ -383,7 +389,7 @@ func (h *AgentHub) handleAgentMessage(ctx context.Context, serverID int, serverN
 		if err := json.Unmarshal(b, &st); err != nil {
 			return
 		}
-		if st.Status != "transferring" && st.Status != "completed" && st.Status != "failed" {
+		if st.Status != "transferring" && st.Status != "completed" && st.Status != "failed" && st.Status != "cancelled" {
 			return
 		}
 		if st.FileSize < 0 || st.BytesTransferred < 0 || len(st.SHA256) > 64 {
@@ -393,22 +399,49 @@ func (h *AgentHub) handleAgentMessage(ctx context.Context, serverID int, serverN
 			return
 		}
 		_, err := h.pool.Exec(ctx, `WITH changed AS (
-			UPDATE file_transfers SET status=$2, file_size=CASE WHEN $2='failed' THEN file_size ELSE $3 END,
-			bytes_transferred=CASE WHEN $2='failed' THEN bytes_transferred ELSE GREATEST(bytes_transferred, $7) END,
+			UPDATE file_transfers SET status=$2, file_size=CASE WHEN $2 IN ('failed','cancelled') THEN file_size ELSE $3 END,
+			bytes_transferred=GREATEST(bytes_transferred, $7),
 			entry_type=CASE WHEN $8<>'' THEN $8 ELSE entry_type END,
-			sha256=CASE WHEN $2='failed' THEN sha256 ELSE $4 END, error_message=$5,
-			completed_at=CASE WHEN $2 IN ('completed','failed') THEN now() END
-			WHERE id=$1 AND status IN ('pending','transferring') AND (
-				($2='completed' AND target_server_id=$6) OR ($2='transferring' AND source_server_id=$6)
-				OR ($2='failed' AND $6 IN (source_server_id,target_server_id)))
-			RETURNING id,initiated_by,source_server_id,status)
+			sha256=CASE WHEN $2 IN ('failed','cancelled') THEN sha256 ELSE $4 END, error_message=$5,
+			completed_at=CASE WHEN $2<>'transferring' THEN now() END
+			WHERE id=$1 AND (
+				(status IN ('pending','transferring') AND (
+					($2='completed' AND target_server_id=$6) OR ($2='transferring' AND source_server_id=$6)
+					OR ($2='failed' AND $6 IN (source_server_id,target_server_id))))
+				OR (status IN ('cancel_requested','cancel_unknown') AND target_server_id=$6
+					AND $2 IN ('completed','cancelled','failed')))
+			RETURNING id,initiated_by,source_server_id,status,cancel_requested_at)
 			INSERT INTO audit_logs(user_id,username,action,target_server_id,details,result)
-			SELECT initiated_by,COALESCE(u.username,'agent'),'p2p_transfer',source_server_id,'№'||changed.id,
-				CASE WHEN changed.status='completed' THEN 'success' ELSE 'error' END
-			FROM changed LEFT JOIN users u ON u.id=initiated_by WHERE changed.status IN ('completed','failed')`,
+			SELECT CASE WHEN changed.status<>'cancelled' THEN initiated_by END,
+				CASE WHEN changed.status='cancelled' THEN 'agent' ELSE COALESCE(u.username,'agent') END,
+				CASE WHEN changed.status='cancelled' THEN 'p2p_cancel' ELSE 'p2p_transfer' END,
+				source_server_id, '№'||changed.id||CASE
+					WHEN changed.status='completed' AND cancel_requested_at IS NOT NULL THEN ' · Завершено до отмены'
+					WHEN changed.status='failed' THEN ' · '||$5 ELSE '' END,
+				CASE WHEN changed.status='failed' THEN 'error' ELSE 'success' END
+			FROM changed LEFT JOIN users u ON u.id=initiated_by WHERE changed.status<>'transferring'`,
 			st.TransferID, st.Status, st.FileSize, st.SHA256, st.Error, serverID, st.BytesTransferred, st.EntryType)
 		if err != nil {
 			log.Printf("[p2p] status update: %v", err)
+		}
+	}
+}
+
+func (h *AgentHub) retryCancellations(ctx context.Context, ac *agentConn) {
+	rows, err := h.pool.Query(ctx, `SELECT id FROM file_transfers
+		WHERE target_server_id=$1 AND status IN ('cancel_requested','cancel_unknown')`, ac.serverID)
+	if err != nil {
+		log.Printf("[p2p] load cancellations: %v", err)
+		return
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		log.Printf("[p2p] read cancellations: %v", err)
+		return
+	}
+	for _, id := range ids {
+		if err := ac.writeJSON(shared.Envelope{Type: shared.MsgP2PCancel, Payload: shared.P2PCancelRequest{TransferID: id}}); err != nil {
+			return
 		}
 	}
 }

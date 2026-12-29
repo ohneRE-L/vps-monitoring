@@ -13,6 +13,9 @@ const statusLabels: Record<FileTransferItem['status'], string> = {
   awaiting_approval: 'Ожидает подтверждения',
   pending: 'Ожидание',
   transferring: 'Передача',
+  cancel_requested: 'Отмена запрошена',
+  cancel_unknown: 'Результат отмены неизвестен',
+  cancelled: 'Отменено',
   completed: 'Завершено',
   failed: 'Ошибка',
   rejected: 'Отклонено',
@@ -23,7 +26,7 @@ const statusColor = (status: FileTransferItem['status']) =>
     ? 'var(--status-ok)'
     : status === 'failed' || status === 'rejected'
     ? 'var(--status-err)'
-    : status === 'awaiting_approval'
+    : status === 'awaiting_approval' || status === 'cancelled'
     ? 'var(--status-info)'
     : 'var(--status-warn)';
 
@@ -404,7 +407,7 @@ export const P2PTransferView: React.FC<P2PTransferViewProps> = ({ user, servers 
                   <td className="px-4 py-3 text-[13px]">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium" style={{ color: statusColor(tr.status) }}>
-                        {statusLabels[tr.status]}
+                        {tr.status === 'completed' && tr.cancel_requested ? 'Завершено до отмены' : statusLabels[tr.status]}
                       </span>
                       {isAdmin && tr.status === 'awaiting_approval' && (
                         <>

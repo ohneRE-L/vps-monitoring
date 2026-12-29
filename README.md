@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy
 # Ручная настройка сервера
 curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- server --manual
 
-# Удаление (добавьте --purge для удаления конфигов и БД/файлов)
+# Удаление с сохранением данных. Для --purge см. условия в deploy/LINUX_SETUP.md
 curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- uninstall-server
 curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- uninstall-agent
 ```

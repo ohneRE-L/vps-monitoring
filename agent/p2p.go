@@ -441,8 +441,18 @@ func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 	}
 	listenAddr := net.JoinHostPort(advertisedIP, port)
 
+	ctx, done := registerP2P("recv", req.TransferID)
+	// Once the target has been published, even a concurrent cancel must
+	// report completion. Only a failed receive can acknowledge cancellation.
+	report := reportFn
+	reportFn = func(st shared.P2PStatusUpdate) {
+		if st.Status == "failed" && ctx.Err() != nil {
+			st.Status = "cancelled"
+			st.Error = ""
+		}
+		report(st)
+	}
 	go func() {
-		ctx, done := registerP2P("recv", req.TransferID)
 		defer done()
 		defer ln.Close()
 		stopLn := context.AfterFunc(ctx, func() { _ = ln.Close() })
@@ -450,11 +460,7 @@ func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 		_ = ln.SetDeadline(time.Now().Add(60 * time.Second))
 		raw, err := ln.Accept()
 		if err != nil {
-			msg := "Источник не подключился"
-			if ctx.Err() != nil {
-				msg = "Передача отменена"
-			}
-			reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", Error: msg})
+			reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", Error: "Источник не подключился"})
 			return
 		}
 		conn := tls.Server(raw, tlsCfg)
@@ -550,11 +556,7 @@ func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 			}
 		}
 		if err != nil {
-			msg := err.Error()
-			if ctx.Err() != nil {
-				msg = "Передача отменена"
-			}
-			reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: msg})
+			reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: err.Error()})
 			return
 		}
 
@@ -575,6 +577,16 @@ func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 // ExecuteP2PSend connects directly to the target agent over TLS 1.3, verifies certificate pin,
 // and streams either a regular file or a deterministic POSIX tar stream for a directory.
 func ExecuteP2PSend(req shared.P2PSendRequest, reportFn func(shared.P2PStatusUpdate)) {
+	ctx, done := registerP2P("send", req.TransferID)
+	defer done()
+	executeP2PSend(ctx, req, reportFn)
+}
+
+func executeP2PSend(ctx context.Context, req shared.P2PSendRequest, reportFn func(shared.P2PStatusUpdate)) {
+	if ctx.Err() != nil {
+		reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", Error: "Передача отменена"})
+		return
+	}
 	resolved, isAbs, err := resolveP2PPath(req.SourcePath, req.AllowAnyPath)
 	if err != nil {
 		reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", Error: err.Error()})
@@ -597,9 +609,6 @@ func ExecuteP2PSend(req shared.P2PSendRequest, reportFn func(shared.P2PStatusUpd
 		reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", Error: "Ожидается обычный файл или каталог"})
 		return
 	}
-
-	ctx, done := registerP2P("send", req.TransferID)
-	defer done()
 
 	kind := "file"
 	hasher := sha256.New()

@@ -67,14 +67,18 @@ func TestIncidentAndSession(t *testing.T) {
 		t.Fatal("settings not restored")
 	}
 	call(s.HandleRules, "1", `{"metric":"cpu","threshold":80,"delay_sec":0,"recovery":60}`, 200)
-	agent := httptest.NewServer(hub.HandleWS())
+	ended := make(chan struct{})
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(ended)
+		hub.HandleWS()(w, r)
+	}))
 	defer agent.Close()
 	headers := http.Header{"X-Agent-Uid": {"vps-local-01"}, "X-Agent-Token": {db.DemoToken}}
 	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(agent.URL, "http"), headers)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { conn.Close(); <-ended }()
 	waitConnected(t, hub, true)
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	sample := shared.TelemetryPayload{Timestamp: time.Now(), CPUPercent: 94, TopProcesses: []shared.ProcessInfo{{Name: "fixture", PID: 5}}}
@@ -193,6 +197,8 @@ func TestAuditAvailabilityAndCancel(t *testing.T) {
 			auth.Middleware(secret, pool)(http.HandlerFunc(s.HandleListAuditLogs)).ServeHTTP(rw, r)
 		case strings.HasPrefix(url, "/api/servers/"):
 			auth.Middleware(secret, pool)(http.HandlerFunc(s.HandleAvailability)).ServeHTTP(rw, r)
+		case url == "/api/transfers":
+			auth.Middleware(secret, pool)(http.HandlerFunc(s.HandleStartTransfer)).ServeHTTP(rw, r)
 		case strings.HasPrefix(url, "/api/transfers/"):
 			auth.Middleware(secret, pool)(http.HandlerFunc(s.HandleCancelTransfer)).ServeHTTP(rw, r)
 		}
@@ -205,7 +211,8 @@ func TestAuditAvailabilityAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Backdate server creation and seed overlapping offline outages (merged downtime = 30s).
-	if _, err := pool.Exec(ctx, `UPDATE servers SET created_at=now()-interval '1 hour' WHERE id=1`); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE servers SET created_at=now()-interval '1 hour' WHERE id=1;
+		INSERT INTO metrics(server_id, recorded_at) VALUES (1,now()-interval '1 hour')`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO alerts(server_id,severity,rule_name,message,status,created_at,resolved_at) VALUES
@@ -241,7 +248,55 @@ func TestAuditAvailabilityAndCancel(t *testing.T) {
 		t.Fatalf("unexpected csv export: %d %s", csvRW.Code, csvRW.Body.String())
 	}
 
+	// A refused transfer and its audit entry must be committed together.
+	if r := call("POST", "/api/transfers", "", `{"source_server_id":1,"target_server_id":2,"source_path":"a","target_path":"b"}`); r.Code != 502 {
+		t.Fatal(r.Body.String())
+	}
+	var recorded bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM file_transfers ft JOIN audit_logs a
+		ON a.details='№'||ft.id||' · '||ft.error_message
+		WHERE ft.status='failed' AND a.action='p2p_transfer' AND a.result='error' AND a.username='admin')`).Scan(&recorded); err != nil || !recorded {
+		t.Fatalf("missing audit for rejected dispatch: %v", err)
+	}
+
 	// Availability calculation.
+	if _, err := pool.Exec(ctx, `UPDATE servers SET created_at=now()-interval '15 days' WHERE id=2;
+		INSERT INTO metrics(server_id, recorded_at) VALUES (2,now()-interval '10 days');
+		INSERT INTO alerts(server_id,rule_name,message,created_at,resolved_at) VALUES
+		(2,'check_99','fixture',now()-interval '1 hour',now()-interval '30 minutes')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, days := range []string{"7", "30"} {
+		r := call("GET", "/api/servers/2/availability?days="+days, "2", "")
+		var report map[string]any
+		if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &report) != nil {
+			t.Fatal(r.Body.String())
+		}
+		if days == "7" {
+			for _, field := range []string{"uptime_percent", "downtime_sec", "longest_outage_sec"} {
+				if value, ok := report[field]; !ok || value != nil {
+					t.Fatalf("unobserved server: %s=%v", field, value)
+				}
+			}
+			if report["unknown_sec"] != float64(7*86400) {
+				t.Fatal(r.Body.String())
+			}
+		} else {
+			unknown, ok := report["unknown_sec"].(float64)
+			if report["uptime_percent"] != float64(100) || !ok || unknown < 15*86400-30 {
+				t.Fatal(r.Body.String())
+			}
+		}
+		if report["check_outage_count"] != float64(1) {
+			t.Fatal("external check failures must remain visible without agent measurements")
+		}
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO metrics(server_id, recorded_at) VALUES (2,now())`); err != nil {
+		t.Fatal(err)
+	}
+	if r := call("GET", "/api/servers/2/availability?days=7", "2", ""); !strings.Contains(r.Body.String(), `"check_outage_count":1`) {
+		t.Fatal(r.Body.String())
+	}
 	avRW := call("GET", "/api/servers/1/availability?days=7", "1", "")
 	if avRW.Code != 200 {
 		t.Fatalf("availability: %d %s", avRW.Code, avRW.Body.String())
@@ -249,14 +304,16 @@ func TestAuditAvailabilityAndCancel(t *testing.T) {
 	var av struct {
 		OutageCount int     `json:"outage_count"`
 		DowntimeSec int64   `json:"downtime_sec"`
+		LongestSec  int64   `json:"longest_outage_sec"`
+		UnknownSec  int64   `json:"unknown_sec"`
 		Uptime      float64 `json:"uptime_percent"`
 	}
-	if json.Unmarshal(avRW.Body.Bytes(), &av) != nil || av.OutageCount != 2 || av.DowntimeSec < 29 || av.DowntimeSec > 31 || av.Uptime >= 100 {
+	if json.Unmarshal(avRW.Body.Bytes(), &av) != nil || av.OutageCount != 2 || av.DowntimeSec != 30 || av.LongestSec != 30 || av.UnknownSec < 3540 || av.Uptime != 50 {
 		t.Fatalf("unexpected availability: %s", avRW.Body.String())
 	}
 
 	// Cancel transfer and reject second cancel.
-	if r := call("POST", "/api/transfers/cancel", strconv.FormatInt(trID, 10), ""); r.Code != 200 {
+	if r := call("POST", "/api/transfers/cancel", strconv.FormatInt(trID, 10), ""); r.Code != 202 || !strings.Contains(r.Body.String(), "cancel_unknown") {
 		t.Fatalf("cancel transfer: %d %s", r.Code, r.Body.String())
 	}
 	if r := call("POST", "/api/transfers/cancel", strconv.FormatInt(trID, 10), ""); r.Code != 409 {
@@ -339,5 +396,224 @@ func TestTransferApprovalWorkflow(t *testing.T) {
 	// Blocked root path rejected immediately even for admin.
 	if r := do(adminTok, s.HandleStartTransfer, "POST", "", `{"source_server_id":1,"target_server_id":2,"source_path":"/","target_path":"/tmp/x"}`); r.Code != 400 {
 		t.Fatalf("expected 400 for root path, got %d", r.Code)
+	}
+
+	// Drive the real request/response path with two local WebSocket peers.
+	if _, err := pool.Exec(ctx, `INSERT INTO agents(server_id,agent_uid,token_hash) VALUES (2,'test-destination',$1)`, db.HashToken(db.DemoToken)); err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{}, 2)
+	agentServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { closed <- struct{}{} }()
+		hub.HandleWS()(w, r)
+	}))
+	defer agentServer.Close()
+	connect := func(uid string) *websocket.Conn {
+		t.Helper()
+		headers := http.Header{}
+		headers.Set("X-Agent-UID", uid)
+		headers.Set("X-Agent-Token", db.DemoToken)
+		headers.Set("X-Agent-Protocol", "2")
+		headers.Set("X-Agent-P2P-Dir", "1")
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(agentServer.URL, "http"), headers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		return conn
+	}
+	src, dst := connect("vps-local-01"), connect("test-destination")
+	defer func() {
+		src.Close()
+		dst.Close()
+		<-closed
+		<-closed
+	}()
+	for i := 0; i < 100 && (!hub.IsConnected(1) || !hub.IsConnected(2)); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !hub.IsConnected(1) || !hub.IsConnected(2) {
+		t.Fatal("test agents not connected")
+	}
+	read := func(c *websocket.Conn, kind shared.MessageType) shared.Envelope {
+		t.Helper()
+		var msg shared.Envelope
+		if err := c.ReadJSON(&msg); err != nil || msg.Type != kind {
+			t.Fatalf("expected %s, got %s (%v)", kind, msg.Type, err)
+		}
+		return msg
+	}
+	request := `{"source_server_id":1,"target_server_id":2,"source_path":"source","target_path":"copy","replace":true}`
+	challenge := func(w *httptest.ResponseRecorder) string {
+		t.Helper()
+		var response struct{ Confirmation string }
+		if w.Code != 409 || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.Confirmation == "" {
+			t.Fatalf("expected replacement challenge, got %d", w.Code)
+		}
+		return response.Confirmation
+	}
+	verifyCount := func(want int) {
+		t.Helper()
+		var count int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM file_transfers`).Scan(&count); err != nil || count != want {
+			t.Fatalf("expected %d transfers, got %d (%v)", want, count, err)
+		}
+	}
+	start := func(fn http.HandlerFunc, id, body string) <-chan *httptest.ResponseRecorder {
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- do(adminTok, fn, "POST", id, body) }()
+		return done
+	}
+	listen := func(replace bool) (int64, string) {
+		t.Helper()
+		msg := read(dst, shared.MsgP2PListen)
+		var req shared.P2PListenRequest
+		data, _ := json.Marshal(msg.Payload)
+		if json.Unmarshal(data, &req) != nil || req.Replace != replace || req.TransferID <= 0 {
+			t.Fatal("wrong listener request")
+		}
+		return req.TransferID, msg.RequestID
+	}
+	ready := func(id int64, requestID string, exists bool) {
+		t.Helper()
+		result := shared.P2PListenReady{TransferID: id, ListenAddr: "127.0.0.1:12345", CertSHA256: "fixture", Exists: exists}
+		if exists {
+			result.Error = "already exists"
+		}
+		if err := dst.WriteJSON(shared.Envelope{Type: shared.MsgP2PListenReady, RequestID: requestID, Payload: result}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	directToken := challenge(do(adminTok, s.HandleStartTransfer, "POST", "", request))
+	verifyCount(1)
+	directBody := strings.TrimSuffix(request, "}") + `,"confirmation":"` + directToken + `"}`
+	done := start(s.HandleStartTransfer, "", directBody)
+	id, reqID := listen(true)
+	ready(id, reqID, false)
+	if response := <-done; response.Code != 202 {
+		t.Fatal(response.Body.String())
+	}
+	read(src, shared.MsgP2PSend)
+	verifyCount(2)
+	if r := do(adminTok, s.HandleStartTransfer, "POST", "", directBody); r.Code != 409 {
+		t.Fatal("confirmation replay accepted")
+	}
+	verifyCount(2)
+
+	for _, explicit := range []bool{true, false} {
+		body := strings.Replace(request, "true", strconv.FormatBool(explicit), 1)
+		r := do(opTok, s.HandleStartTransfer, "POST", "", body)
+		if r.Code != 202 || json.Unmarshal(r.Body.Bytes(), &created) != nil {
+			t.Fatal("operator request failed")
+		}
+		key := strconv.FormatInt(created.TransferID, 10)
+		var token string
+		if explicit {
+			token = challenge(do(adminTok, s.HandleApproveTransfer, "POST", key, `{"replace":true}`))
+		} else {
+			done = start(s.HandleApproveTransfer, key, `{"replace":false}`)
+			id, reqID = listen(false)
+			ready(id, reqID, true)
+			token = challenge(<-done)
+		}
+		done = start(s.HandleApproveTransfer, key, `{"replace":true,"confirmation":"`+token+`"}`)
+		id, reqID = listen(true)
+		if id != created.TransferID {
+			t.Fatal("approval changed transfer ID")
+		}
+		ready(id, reqID, false)
+		if response := <-done; response.Code != 202 {
+			t.Fatalf("approval failed: %d", response.Code)
+		}
+		read(src, shared.MsgP2PSend)
+	}
+	verifyCount(4)
+
+	// The cancellation must win even if the listener sends a late success.
+	done = start(s.HandleStartTransfer, "", strings.Replace(request, "true", "false", 1))
+	id, reqID = listen(false)
+	key := strconv.FormatInt(id, 10)
+	if r := do(adminTok, s.HandleCancelTransfer, "POST", key, ""); r.Code != 200 {
+		t.Fatal(r.Code)
+	}
+	read(src, shared.MsgP2PCancel)
+	read(dst, shared.MsgP2PCancel)
+	ready(id, reqID, false)
+	if response := <-done; response.Code != 409 {
+		t.Fatalf("late listener response: %d", response.Code)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status,error_message FROM file_transfers WHERE id=$1`, id).Scan(&st, &reason); err != nil || st != "cancelled" || reason != "" {
+		t.Fatalf("cancellation overwritten: %s %s", st, reason)
+	}
+	// A new command is a deterministic barrier for the source connection.
+	if err := hub.SendOneWay(1, shared.Envelope{Type: shared.MsgGetTraffic}); err != nil {
+		t.Fatal(err)
+	}
+	read(src, shared.MsgGetTraffic)
+
+	// The sender cannot decide whether the receiver published the file.
+	for _, outcome := range []string{"completed", "cancelled"} {
+		var active int64
+		if err := pool.QueryRow(ctx, `INSERT INTO file_transfers(source_server_id,target_server_id,source_path,target_path,status)
+			VALUES (1,2,'a','b','transferring') RETURNING id`).Scan(&active); err != nil {
+			t.Fatal(err)
+		}
+		r := do(adminTok, s.HandleCancelTransfer, "POST", strconv.FormatInt(active, 10), "")
+		if r.Code != 202 || !strings.Contains(r.Body.String(), "cancel_requested") {
+			t.Fatal(r.Body.String())
+		}
+		read(src, shared.MsgP2PCancel)
+		read(dst, shared.MsgP2PCancel)
+		if outcome == "completed" {
+			// A lost receiver connection leaves the outcome open until it reconnects.
+			dst.Close()
+			<-closed
+			if err := pool.QueryRow(ctx, `SELECT status FROM file_transfers WHERE id=$1`, active).Scan(&st); err != nil || st != "cancel_unknown" {
+				t.Fatalf("receiver disconnected: %s (%v)", st, err)
+			}
+			dst = connect("test-destination")
+			retry := read(dst, shared.MsgP2PCancel)
+			var req shared.P2PCancelRequest
+			data, _ := json.Marshal(retry.Payload)
+			if json.Unmarshal(data, &req) != nil || req.TransferID != active {
+				t.Fatalf("unexpected retry: %s", data)
+			}
+		}
+		for _, update := range []struct {
+			conn   *websocket.Conn
+			status string
+		}{{src, "failed"}, {dst, outcome}} {
+			if err := update.conn.WriteJSON(shared.Envelope{Type: shared.MsgP2PStatus, Payload: shared.P2PStatusUpdate{
+				TransferID: active, Status: update.status, FileSize: 8, BytesTransferred: 8,
+			}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 0; i < 100; i++ {
+			if err := pool.QueryRow(ctx, `SELECT status FROM file_transfers WHERE id=$1`, active).Scan(&st); err != nil {
+				t.Fatal(err)
+			}
+			if st == outcome {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if st != outcome {
+			t.Fatalf("expected %s, got %s", outcome, st)
+		}
+		list := do(adminTok, s.HandleListTransfers, "GET", "", "")
+		var transfers []struct {
+			ID              int64  `json:"id"`
+			Status          string `json:"status"`
+			CancelRequested bool   `json:"cancel_requested"`
+		}
+		if list.Code != 200 || json.Unmarshal(list.Body.Bytes(), &transfers) != nil || len(transfers) == 0 ||
+			transfers[0].ID != active || transfers[0].Status != outcome || !transfers[0].CancelRequested {
+			t.Fatalf("unexpected transfer history: %s", list.Body.String())
+		}
+		var successes int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_logs WHERE action='p2p_cancel' AND result='success' AND details='№'||$1::bigint`, active).Scan(&successes); err != nil || (successes == 1) != (outcome == "cancelled") {
+			t.Fatalf("incorrect cancellation audit for %s: %d (%v)", outcome, successes, err)
+		}
 	}
 }

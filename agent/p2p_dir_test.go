@@ -109,3 +109,34 @@ func TestP2PDirectoryAndAnyPath(t *testing.T) {
 		t.Fatalf("expected updated-root, got %q err=%v", got2, err)
 	}
 }
+
+func TestP2PReceiverCancelAndReplay(t *testing.T) {
+	client := NewAgentClient("", "", "", "127.0.0.1", time.Second)
+	path := filepath.Join(t.TempDir(), "backup")
+	if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client.handleServerMessage(shared.Envelope{Type: shared.MsgP2PListen, Payload: shared.P2PListenRequest{
+		TransferID: 11, TargetPath: path, Token: "token", AllowAnyPath: true, Replace: true,
+	}})
+	ready := (<-client.sendCh).Payload.(shared.P2PListenReady)
+	if ready.Error != "" {
+		t.Fatal(ready.Error)
+	}
+	cancel := shared.Envelope{Type: shared.MsgP2PCancel, Payload: shared.P2PCancelRequest{TransferID: 11}}
+	for i := 0; i < 2; i++ {
+		client.handleServerMessage(cancel)
+		select {
+		case env := <-client.sendCh:
+			st := env.Payload.(shared.P2PStatusUpdate)
+			if st.Status != "cancelled" || st.TransferID != 11 {
+				t.Fatal(st)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing cancellation result")
+		}
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "old" {
+		t.Fatalf("backup changed: %q (%v)", data, err)
+	}
+}

@@ -59,7 +59,11 @@ func TestAgentTrafficAPI(t *testing.T) {
 	}
 	hub := ws.NewAgentHub(pool, ws.NewClientHub(), nil, true)
 	s := &Server{hub: hub}
-	server := httptest.NewServer(hub.HandleWS())
+	closed := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { closed <- struct{}{} }()
+		hub.HandleWS()(w, r)
+	}))
 	defer server.Close()
 	headers := http.Header{}
 	headers.Set("X-Agent-UID", "vps-local-01")
@@ -107,6 +111,7 @@ func TestAgentTrafficAPI(t *testing.T) {
 			t.Fatal("old agent should not be queried")
 		}
 		conn.Close()
+		<-closed
 		waitConnected(t, hub, false)
 	}
 }

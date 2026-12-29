@@ -40,16 +40,29 @@ export const ServerDetailView: React.FC<ServerDetailViewProps> = ({
   const [availDays, setAvailDays] = useState<7 | 30>(7);
   const [availability, setAvailability] = useState<AvailabilityReport>();
   const [availFailed, setAvailFailed] = useState(false);
+  const hasSample = Boolean(server.latest);
   const [openIncident, setOpenIncident] = useState<number>();
   const loadData = () => setRefresh(n => n+1);
 
   useEffect(() => {
     const controller = new AbortController();
-    apiFetch<AvailabilityReport>(`/api/servers/${server.id}/availability?days=${availDays}`, { signal: controller.signal })
-      .then(data => { if (!controller.signal.aborted) { setAvailability(data); setAvailFailed(false); } })
-      .catch(() => { if (!controller.signal.aborted) setAvailFailed(true); });
-    return () => controller.abort();
-  }, [server.id, availDays, refresh]);
+    setAvailFailed(false);
+    setAvailability(undefined);
+    let timer: number;
+    const load = async () => {
+      try {
+        const data = await apiFetch<AvailabilityReport>(`/api/servers/${server.id}/availability?days=${availDays}`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setAvailability(data);
+        setAvailFailed(false);
+      } catch {
+        if (!controller.signal.aborted) setAvailFailed(true);
+      }
+      if (!paused && !controller.signal.aborted) timer = window.setTimeout(load, 60_000);
+    };
+    void load();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [server.id, server.status, hasSample, availDays, refresh, paused]);
 
   const toggleTrafficPin = () => {
     const current = readPinnedTraffic(user.id);
@@ -479,11 +492,18 @@ export const ServerDetailView: React.FC<ServerDetailViewProps> = ({
           </div>
         </div>
         {availFailed && <p role="alert" className="data-error">Не удалось загрузить отчёт доступности.</p>}
-        {availability ? (
+        {availability?.uptime_percent === null ? (
+          <p role="status" className="text-sm text-[var(--text-muted)]">
+            Нет данных агента за выбранный период.
+            {availability.check_outage_count > 0 && ' Сбоев внешних проверок за период — ' + availability.check_outage_count + '.'}
+          </p>
+        ) : availability ? (
           <div className="space-y-4">
             <div className="grid grid-cols-2 divide-y divide-[var(--border-subtle)] rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] sm:grid-cols-4 sm:divide-x sm:divide-y-0">
               <div className="px-4 py-3">
-                <div className="text-[13px] text-[var(--text-secondary)]">Доступность</div>
+                <div className="text-[13px] text-[var(--text-secondary)]">
+                  {availability.unknown_sec > 0 ? 'Доступность за время наблюдения' : 'Доступность'}
+                </div>
                 <div className="mt-1 text-base font-semibold tabular-nums" style={{ color: availability.uptime_percent >= 99 ? 'var(--status-ok)' : availability.uptime_percent >= 95 ? 'var(--status-warn)' : 'var(--status-err)' }}>
                   {availability.uptime_percent.toFixed(2)}%
                 </div>
@@ -491,13 +511,13 @@ export const ServerDetailView: React.FC<ServerDetailViewProps> = ({
               <div className="px-4 py-3">
                 <div className="text-[13px] text-[var(--text-secondary)]">Суммарный простой</div>
                 <div className="mt-1 text-base font-semibold tabular-nums text-[var(--text-primary)]">
-                  {availability.downtime_sec > 0 ? formatUptime(availability.downtime_sec) : '0с'}
+                  {availability.downtime_sec ? formatUptime(availability.downtime_sec) : '0 с'}
                 </div>
               </div>
               <div className="px-4 py-3">
                 <div className="text-[13px] text-[var(--text-secondary)]">Макс. простой</div>
                 <div className="mt-1 text-base font-semibold tabular-nums text-[var(--text-primary)]">
-                  {availability.longest_outage_sec > 0 ? formatUptime(availability.longest_outage_sec) : '0с'}
+                  {availability.longest_outage_sec ? formatUptime(availability.longest_outage_sec) : '0 с'}
                 </div>
               </div>
               <div className="px-4 py-3">
@@ -507,6 +527,9 @@ export const ServerDetailView: React.FC<ServerDetailViewProps> = ({
                 </div>
               </div>
             </div>
+            {availability.unknown_sec > 0 && (
+              <p className="text-sm text-[var(--text-muted)]">Без данных за период — {formatUptime(availability.unknown_sec)}</p>
+            )}
             {availability.outages.length > 0 ? (
               <div className="divide-y divide-[var(--border-subtle)] text-sm">
                 {availability.outages.map(o => (

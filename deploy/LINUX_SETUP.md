@@ -31,9 +31,11 @@ curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy
   --admin-pass 'ВашНадёжныйПароль12+' \
   --with-agent
 ```
-Доступные флаги: `--port`, `--db docker|local`, `--domain`, `--email`, `--admin-pass` (`12..72` байт, только для новой БД), `--with-agent` / `--no-agent`, `--bin-url`.
+Доступные флаги: `--port`, `--db docker|local`, `--domain`, `--email`, `--admin-pass` (`12..72` байт, только для новой БД), `--with-agent` / `--no-agent`, `--listen-ip`, `--bin-url`.
 
-Повторный запуск `server --auto` или `server --manual` **обновляет** бинарник и фронтенд, сохраняя существующие секреты, пароль администратора и базу данных.
+Для входящих P2P-передач локальный агент сообщает отправителю адрес из `AGENT_LISTEN_IP`. При первой установке скрипт выбирает IPv4 основного маршрута. При обновлении он сохраняет заданный адрес. Для сервера с несколькими интерфейсами, за NAT или с прежним адресом `127.0.0.1` укажите доступный отправителю IP через `server --auto --listen-ip 192.0.2.10`. Подставьте адрес своего сервера. Управляющий WebSocket локального агента подключается к `127.0.0.1`.
+
+Повторный запуск `server --auto` или `server --manual` **обновляет** бинарник и фронтенд, сохраняя существующие секреты, пароль администратора и базу данных. При обновлении агента сохраняются дополнительные параметры `agent.env`, включая `AGENT_MANAGED_SERVICES`, `AGENT_P2P_DISABLE_ANY_PATH` и `AGENT_TRAFFIC`.
 
 ### Установка агента одной командой
 Через единый установщик:
@@ -58,7 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy
 # Удалить центральный сервер (оставив конфиг и БД)
 curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- uninstall-server
 
-# Удалить центральный сервер полностью вместе с конфигом, /opt/server-monitor и БД
+# Удалить центральный сервер вместе с БД, созданной этим установщиком
 curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- uninstall-server --purge
 
 # Удалить агент (оставив /etc/server-agent и /var/lib/server-agent)
@@ -67,6 +69,8 @@ curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy
 # Удалить агент полностью вместе с файлами и пользователем server-agent
 curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- uninstall-agent --purge
 ```
+Установщик сохраняет тип и идентификаторы созданной БД в `/etc/server-monitor/database.owner`. Если файл отсутствует или идентификаторы изменились, `--purge` прерывается до удаления. Для старых установок используйте `uninstall-server` с сохранением конфигурации и базы. Команда `uninstall-server --purge --keep-db` оставляет БД, но удаляет конфигурацию и каталог приложения. Сохраните параметры подключения перед её запуском.
+
 Для `install-agent.sh` также доступны флаги `--uninstall` и `--uninstall --purge`.
 
 ---

@@ -5,6 +5,9 @@ REPO="ohneRE-L/vps-monitoring"
 APP_DIR="/opt/server-monitor"
 SERVER_ENV_DIR="/etc/server-monitor"
 SERVER_ENV="${SERVER_ENV_DIR}/server.env"
+DB_OWNER="${SERVER_ENV_DIR}/database.owner"
+DB_CONTAINER="server-monitor-db"
+DB_VOLUME="server-monitor_pgdata"
 SERVER_UNIT="/etc/systemd/system/server-monitor.service"
 SERVER_BIN_URL="https://github.com/${REPO}/releases/latest/download/server-linux"
 
@@ -27,7 +30,7 @@ require_root() {
 }
 
 has_tty() {
-  [ -r /dev/tty ] && [ -w /dev/tty ]
+  ( : </dev/tty ) 2>/dev/null
 }
 
 ask() {
@@ -134,10 +137,33 @@ WantedBy=multi-user.target
 EOF
 }
 
+default_listen_ip() {
+  local addr=""
+  if [ -f "$AGENT_ENV" ]; then
+    addr="$(sed -nE 's/^[[:space:]]*AGENT_LISTEN_IP[[:space:]]*=(.*)$/\1/p' "$AGENT_ENV" | tail -n 1)"
+  fi
+  if [ -z "$addr" ] && command -v ip >/dev/null 2>&1; then
+    addr="$(ip -4 route get 192.0.2.1 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i=="src") print $(i+1)}' || true)"
+  fi
+  if [ -z "$addr" ]; then
+    addr="$(hostname -I 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i ~ /^[0-9.]+$/ && $i !~ /^127\./) {print $i; exit}}' || true)"
+  fi
+  printf '%s' "${addr:-127.0.0.1}"
+}
+
 install_agent() {
   local server_url="$1" uid="$2" token="$3" listen_ip="${4:-}" bin_url="${5:-$AGENT_BIN_URL}"
+  if [ -z "$listen_ip" ]; then listen_ip="$(default_listen_ip)"; fi
+  case "$listen_ip" in
+    127.*|::1|localhost)
+      echo "Предупреждение: $listen_ip доступен только на этом узле. Для P2P между серверами укажите --listen-ip с адресом, доступным отправителю." >&2 ;;
+  esac
   if [ -z "$server_url" ] || [ -z "$uid" ] || [ -z "$token" ]; then
     echo "Ошибка: требуются SERVER_URL, AGENT_UID и AGENT_TOKEN." >&2
+    exit 1
+  fi
+  if [[ "$server_url$uid$token$listen_ip" == *$'\n'* || "$server_url$uid$token$listen_ip" == *$'\r'* ]]; then
+    echo "Ошибка: параметры агента должны быть однострочными." >&2
     exit 1
   fi
   check_arch
@@ -152,13 +178,14 @@ install_agent() {
   echo "[2/4] Запись ${AGENT_ENV}..."
   install -d -m 0700 "$AGENT_ENV_DIR"
   umask 077
-  cat > "$AGENT_ENV" <<EOF
-SERVER_URL=${server_url}
-AGENT_UID=${uid}
-AGENT_TOKEN=${token}
-AGENT_LISTEN_IP=${listen_ip}
-EOF
-  chmod 0600 "$AGENT_ENV"
+  local tmp
+  tmp="$(mktemp "${AGENT_ENV_DIR}/.agent.env.XXXXXX")"
+  if [ -f "$AGENT_ENV" ]; then
+    # Keep local policy and custom options verbatim. Never source the env file.
+    sed -E '/^[[:space:]]*(SERVER_URL|AGENT_UID|AGENT_TOKEN|AGENT_LISTEN_IP)[[:space:]]*=/d' "$AGENT_ENV" > "$tmp"
+  fi
+  printf '%s\n' "SERVER_URL=$server_url" "AGENT_UID=$uid" "AGENT_TOKEN=$token" "AGENT_LISTEN_IP=$listen_ip" >> "$tmp"
+  mv -f "$tmp" "$AGENT_ENV"
 
   echo "[3/4] Установка systemd-службы ${AGENT_UNIT}..."
   write_agent_unit
@@ -225,9 +252,33 @@ EOF
   fi
 }
 
+# The marker is written only on fresh provisioning. Existing installations
+# may share the same database names, so their ownership cannot be inferred.
+database_identity() {
+  case "$1" in
+    docker)
+      local container_id volume_created
+      container_id="$(docker container inspect --format '{{.Id}}' "$DB_CONTAINER")" || return 1
+      volume_created="$(docker volume inspect --format '{{.CreatedAt}}' "$DB_VOLUME")" || return 1
+      [[ "$container_id" =~ ^[0-9a-f]{64}$ && -n "$volume_created" ]] || return 1
+      printf 'docker %s %s\n' "$container_id" "$volume_created"
+      ;;
+    local)
+      local ids
+      ids="$(runuser -u postgres -- psql -X -At -d postgres -v ON_ERROR_STOP=1 -c "
+        SELECT d.oid || ' ' || r.oid FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba
+        WHERE d.datname='server_monitor' AND r.rolname='monitor'")" || return 1
+      [[ "$ids" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+      printf 'local %s\n' "$ids"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 install_server() {
   local mode="auto" port="8090" db_mode="" domain="" email="" admin_pass="" with_agent=1 listen_addr="" bin_url="$SERVER_BIN_URL"
   local upgrading=0
+  local agent_ip=""
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -239,6 +290,7 @@ install_server() {
       --email) email="$2"; shift 2 ;;
       --admin-pass) admin_pass="$2"; shift 2 ;;
       --with-agent) with_agent=1; shift ;;
+      --listen-ip) agent_ip="$2"; shift 2 ;;
       --no-agent) with_agent=0; shift ;;
       --bin-url) bin_url="$2"; shift 2 ;;
       -h|--help)
@@ -251,6 +303,7 @@ install_server() {
     --email <email>        Выпустить TLS-сертификат через certbot (вместе с --domain)
     --admin-pass <пароль>  Пароль администратора admin (12..72 байт, только для новой БД)
     --with-agent           Установить и подключить локальный агент (по умолчанию)
+    --listen-ip <IP>       Адрес локального агента для входящих P2P-передач
     --no-agent             Не устанавливать локальный агент
     --bin-url <url>        Переопределить URL бинарника server-linux
 HELP
@@ -297,6 +350,9 @@ HELP
     fi
     if ask_yn 'Установить и подключить локальный агент на этом сервере?' 'y'; then
       with_agent=1
+      if [ -z "$agent_ip" ]; then
+        agent_ip="$(ask 'IP-адрес локального агента для P2P' "$(default_listen_ip)")"
+      fi
     else
       with_agent=0
     fi
@@ -366,29 +422,46 @@ HELP
       local_agent_token="$(openssl rand -hex 32)"
     fi
 
+    install -d -m 0700 "$SERVER_ENV_DIR"
+    umask 077
+    if [ -e "$DB_OWNER" ]; then
+      echo "Ошибка: обнаружена предыдущая установка без server.env. Восстановите конфигурацию." >&2
+      exit 1
+    fi
     case "$db_mode" in
       docker)
         if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
           echo "Ошибка: Docker Compose не найден. Выберите --db local." >&2
           exit 1
         fi
-        umask 077
+        local containers volumes
+        containers="$(docker container ls -a --filter "name=^/${DB_CONTAINER}$" --format '{{.ID}}')"
+        volumes="$(docker volume ls --filter "name=^${DB_VOLUME}$" --format '{{.Name}}')"
+        if [ -n "$containers$volumes" ] || [ -e "${APP_DIR}/.env" ]; then
+          echo "Ошибка: контейнер, том PostgreSQL или .env уже существует. Проверьте конфигурацию установки." >&2
+          exit 1
+        fi
         printf 'POSTGRES_PASSWORD=%s\n' "$pg_pass" > "${APP_DIR}/.env"
         chmod 0600 "${APP_DIR}/.env"
-        (cd "$APP_DIR" && docker compose up -d --wait postgres)
+        (cd "$APP_DIR" && docker compose -p server-monitor up -d --wait postgres)
         ;;
       local)
         if ! command -v psql >/dev/null 2>&1; then
           apt_install postgresql
         fi
         systemctl enable --now postgresql
-        local pg_esc="${pg_pass//\'/\'\'}"
-        if [ "$(su - postgres -c "psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='monitor'\"" 2>/dev/null | tr -d '[:space:]')" != "1" ]; then
-          su - postgres -c "psql -v ON_ERROR_STOP=1 -c \"CREATE USER monitor WITH PASSWORD '${pg_esc}';\""
+        local existing
+        existing="$(runuser -u postgres -- psql -X -At -d postgres -v ON_ERROR_STOP=1 -c "
+          SELECT EXISTS(SELECT FROM pg_roles WHERE rolname='monitor')
+              OR EXISTS(SELECT FROM pg_database WHERE datname='server_monitor')")"
+        if [ "$existing" != "f" ]; then
+          echo "Ошибка: роль monitor или база server_monitor уже существует. Укажите существующую БД в server.env." >&2
+          exit 1
         fi
-        if [ "$(su - postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='server_monitor'\"" 2>/dev/null | tr -d '[:space:]')" != "1" ]; then
-          su - postgres -c "psql -v ON_ERROR_STOP=1 -c \"CREATE DATABASE server_monitor OWNER monitor;\""
-        fi
+        runuser -u postgres -- psql -X -d postgres -v ON_ERROR_STOP=1 <<EOF
+CREATE USER monitor WITH PASSWORD '${pg_pass}';
+CREATE DATABASE server_monitor OWNER monitor;
+EOF
         ;;
       *)
         echo "Ошибка: неизвестный режим БД '${db_mode}' (ожидается docker или local)." >&2
@@ -399,8 +472,10 @@ HELP
     listen_addr=":${port}"
     [ -n "$domain" ] && listen_addr="127.0.0.1:${port}"
 
-    install -d -m 0700 "$SERVER_ENV_DIR"
-    umask 077
+    local identity
+    identity="$(database_identity "$db_mode")"
+    printf '%s\n' "$identity" > "$DB_OWNER"
+    chmod 0600 "$DB_OWNER"
     cat > "$SERVER_ENV" <<EOF
 LISTEN_ADDR=${listen_addr}
 DATABASE_URL=postgres://monitor:${pg_pass_url}@127.0.0.1:5432/server_monitor?sslmode=disable
@@ -446,7 +521,7 @@ EOF
   if [ "$with_agent" -eq 1 ] && [ -n "$local_agent_token" ]; then
     echo ""
     echo "Подключение локального агента vps-local-01..."
-    install_agent "ws://127.0.0.1:${port}/ws/agent" "vps-local-01" "$local_agent_token" "127.0.0.1"
+    install_agent "ws://127.0.0.1:${port}/ws/agent" "vps-local-01" "$local_agent_token" "$agent_ip"
   fi
 
   echo ""
@@ -471,14 +546,26 @@ EOF
 }
 
 uninstall_server() {
-  local purge=0 drop_db=0
+  local purge=0 keep_db=0 owner="" mode="" current=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --purge) purge=1; drop_db=1; shift ;;
-      --keep-db) drop_db=0; shift ;;
+      --purge) purge=1; shift ;;
+      --keep-db) keep_db=1; shift ;;
       *) echo "Неизвестный параметр uninstall-server: $1" >&2; exit 1 ;;
     esac
   done
+
+  if [ "$purge" -eq 1 ] && [ "$keep_db" -eq 0 ]; then
+    if [ -f "$DB_OWNER" ]; then
+      owner="$(cat "$DB_OWNER")"
+      mode="${owner%% *}"
+      current="$(database_identity "$mode")" || current=""
+    fi
+    if [ -z "$current" ] || [ "$current" != "$owner" ]; then
+      echo "Ошибка: принадлежность БД этой установке не подтверждена. Для удаления сервера с сохранением БД используйте --purge --keep-db." >&2
+      exit 1
+    fi
+  fi
 
   echo "Остановка и удаление службы server-monitor..."
   systemctl disable --now server-monitor >/dev/null 2>&1 || true
@@ -493,19 +580,18 @@ uninstall_server() {
   systemctl daemon-reload
 
   if [ "$purge" -eq 1 ]; then
-    if [ "$drop_db" -eq 1 ]; then
-      if [ -f "${APP_DIR}/docker-compose.yml" ] && command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-        echo "Удаление Docker-контейнера и тома PostgreSQL..."
-        (cd "$APP_DIR" && docker compose down -v) >/dev/null 2>&1 || true
-      fi
-      if command -v psql >/dev/null 2>&1 && systemctl is-active --quiet postgresql 2>/dev/null; then
-        echo "Удаление локальной БД server_monitor и пользователя monitor..."
-        su - postgres -c "psql -c \"DROP DATABASE IF EXISTS server_monitor;\"" >/dev/null 2>&1 || true
-        su - postgres -c "psql -c \"DROP USER IF EXISTS monitor;\"" >/dev/null 2>&1 || true
-      fi
-    fi
+    case "$mode" in
+      docker)
+        local container_id="${owner#docker }"
+        docker container rm -f "${container_id%% *}"
+        docker volume rm "$DB_VOLUME"
+        ;;
+      local)
+        runuser -u postgres -- psql -X -d postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE server_monitor' -c 'DROP USER monitor'
+        ;;
+    esac
     rm -rf "$SERVER_ENV_DIR" "$APP_DIR"
-    echo "Центральный сервер полностью удалён."
+    echo "Центральный сервер удалён."
   else
     rm -f "${APP_DIR}/bin/server"
     echo "Служба и бинарник удалены. Конфиг (${SERVER_ENV_DIR}) и данные БД сохранены."
@@ -539,9 +625,7 @@ cmd_agent() {
     token="$(ask_secret 'AGENT_TOKEN')"
   fi
   if [ -z "$listen_ip" ] && has_tty; then
-    local def_ip
-    def_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-    listen_ip="$(ask 'IP-адрес для P2P (Enter — пропустить)' "$def_ip")"
+    listen_ip="$(ask 'IP-адрес для P2P' "$(default_listen_ip)")"
   fi
   install_agent "$server_url" "$uid" "$token" "$listen_ip" "$bin_url"
 }
@@ -553,7 +637,7 @@ show_menu() {
   install.sh server --auto [параметры]
   install.sh server --manual [параметры]
   install.sh agent -s <ws_url> -u <uid> -t <token> [-l <ip>]
-  install.sh uninstall-server [--purge]
+  install.sh uninstall-server [--purge] [--keep-db]
   install.sh uninstall-agent [--purge]
 USAGE
     exit 1
@@ -623,7 +707,7 @@ case "$ACTION" in
   install.sh server --auto [параметры]                Автоматическая установка/обновление сервера
   install.sh server --manual [параметры]              Ручная (интерактивная) настройка сервера
   install.sh agent -s <url> -u <uid> -t <tok> [-l ip] Установка/обновление агента
-  install.sh uninstall-server [--purge]               Удаление сервера (--purge удалит и БД)
+  install.sh uninstall-server [--purge] [--keep-db]   Удаление сервера (--purge удалит только собственную БД установки)
   install.sh uninstall-agent [--purge]                Удаление агента (--purge удалит и файлы)
 USAGE
     ;;

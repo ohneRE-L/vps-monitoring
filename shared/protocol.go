@@ -214,7 +214,7 @@ type P2PCancelRequest struct {
 // P2PStatusUpdate reports progress/completion of an Agent-to-Agent transfer.
 type P2PStatusUpdate struct {
 	TransferID       int64  `json:"transfer_id"`
-	Status           string `json:"status"` // transferring, completed, failed
+	Status           string `json:"status"` // transferring, completed, failed, cancelled (receiver only)
 	EntryType        string `json:"entry_type,omitempty"`
 	FileSize         int64  `json:"file_size"`
 	BytesTransferred int64  `json:"bytes_transferred,omitempty"`

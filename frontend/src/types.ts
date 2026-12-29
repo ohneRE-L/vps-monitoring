@@ -146,7 +146,9 @@ export interface FileTransferItem {
   bytes_transferred?: number;
   sha256: string;
   mode: string;
-  status: 'awaiting_approval' | 'pending' | 'transferring' | 'completed' | 'failed' | 'rejected';
+  status: 'awaiting_approval' | 'pending' | 'transferring' | 'completed' | 'failed' | 'rejected'
+    | 'cancel_requested' | 'cancel_unknown' | 'cancelled';
+  cancel_requested: boolean;
   error_message: string;
   rejection_reason?: string;
   initiated_by?: number | null;
@@ -198,9 +200,10 @@ export interface AvailabilityReport {
   days: number;
   window_start: string;
   window_end: string;
-  uptime_percent: number;
-  downtime_sec: number;
-  longest_outage_sec: number;
+  uptime_percent: number | null;
+  unknown_sec: number;
+  downtime_sec: number | null;
+  longest_outage_sec: number | null;
   outage_count: number;
   check_outage_count: number;
   outages: AvailabilityOutage[];
