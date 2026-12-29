@@ -4,10 +4,77 @@
 
 ---
 
-## Часть 1. Установка центрального сервера (Backend + Web-панель + PostgreSQL)
+## Быстрая установка одной командой (`deploy/install.sh`)
+
+### Интерактивное меню (выбор режима, установки или удаления)
+```bash
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash
+```
+
+### Автоматическая установка (центральный сервер + PostgreSQL + локальный агент)
+```bash
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- server --auto
+```
+Скрипт сам установит зависимости, скачает `server-linux`, соберёт фронтенд, поднимет PostgreSQL (`docker`, если доступен Docker Compose, иначе локальный пакет `postgresql`), сгенерирует секреты в `/etc/server-monitor/server.env` (`chmod 600`), создаст systemd-службу, подключит локального агента `vps-local-01` и выведет сгенерированный пароль `admin`.
+
+### Ручная установка сервера (интерактивный ввод параметров)
+```bash
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- server --manual
+```
+Или сразу флагами:
+```bash
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- server \
+  --port 8090 \
+  --db docker \
+  --domain monitor.example.com \
+  --email admin@example.com \
+  --admin-pass 'ВашНадёжныйПароль12+' \
+  --with-agent
+```
+Доступные флаги: `--port`, `--db docker|local`, `--domain`, `--email`, `--admin-pass` (`12..72` байт, только для новой БД), `--with-agent` / `--no-agent`, `--bin-url`.
+
+Повторный запуск `server --auto` или `server --manual` **обновляет** бинарник и фронтенд, сохраняя существующие секреты, пароль администратора и базу данных.
+
+### Установка агента одной командой
+Через единый установщик:
+```bash
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- agent \
+  -s wss://monitor.example.com/ws/agent \
+  -u <AGENT_UID> \
+  -t <AGENT_TOKEN> \
+  -l <IP_ЦЕЛЕВОГО_СЕРВЕРА>
+```
+Либо напрямую через `deploy/install-agent.sh` (без аргументов откроется интерактивный ввод):
+```bash
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install-agent.sh | sudo bash -s -- \
+  -s wss://monitor.example.com/ws/agent \
+  -u <AGENT_UID> \
+  -t <AGENT_TOKEN> \
+  -l <IP_ЦЕЛЕВОГО_СЕРВЕРА>
+```
+
+### Удаление одной командой
+```bash
+# Удалить центральный сервер (оставив конфиг и БД)
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- uninstall-server
+
+# Удалить центральный сервер полностью вместе с конфигом, /opt/server-monitor и БД
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- uninstall-server --purge
+
+# Удалить агент (оставив /etc/server-agent и /var/lib/server-agent)
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- uninstall-agent
+
+# Удалить агент полностью вместе с файлами и пользователем server-agent
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- uninstall-agent --purge
+```
+Для `install-agent.sh` также доступны флаги `--uninstall` и `--uninstall --purge`.
+
+---
+
+## Пошаговая ручная установка (без скрипта)
 
 ### 1. Подготовка директории и файлов
-Клонируйте репозиторий (для получения `migrations/001_init.sql` и исходников фронтенда) и скачайте готовый бинарник сервера из последнего релиза:
+Клонируйте репозиторий (для `migrations/001_init.sql` и исходников фронтенда) и скачайте бинарник сервера из последнего релиза:
 
 ```bash
 sudo apt update && sudo apt install -y curl git nodejs npm openssl
@@ -27,10 +94,7 @@ npm ci && npm run build
 ```
 
 ### 2. Настройка PostgreSQL
-
 Для истории метрик требуется PostgreSQL версии 14 или новее.
-
-Выполните следующие команды в одном сеансе Bash. Для новой базы сгенерируйте пароль. При обновлении используйте существующий пароль и сохраните действующий ключ JWT.
 
 ```bash
 export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
@@ -40,7 +104,6 @@ export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
 cd /opt/server-monitor
 docker compose up -d --wait postgres
 ```
-
 **Вариант Б — локальный PostgreSQL:**
 ```bash
 sudo apt install -y postgresql
@@ -49,7 +112,7 @@ sudo -u postgres psql -c "CREATE DATABASE server_monitor OWNER monitor;"
 ```
 
 ### 3. Конфигурация и systemd-служба сервера
-Создайте файл окружения `/etc/server-monitor/server.env`:
+Создайте `/etc/server-monitor/server.env`:
 ```bash
 sudo mkdir -p /etc/server-monitor
 sudo install -m 600 /dev/null /etc/server-monitor/server.env
@@ -63,7 +126,7 @@ STATIC_DIR=/opt/server-monitor/frontend/dist
 EOF
 ```
 
-Эти команды предназначены для новой установки. При обновлении отредактируйте существующий файл вместо его перезаписи. Если база пустая или в ней остался демонстрационный пароль администратора, при первом запуске используйте `INITIAL_ADMIN_PASSWORD` из защищённого файла для учётной записи `admin`. Сохраните пароль в менеджере паролей и удалите строку `INITIAL_ADMIN_PASSWORD` из файла после успешного входа. Прежний пользовательский пароль не меняется. Для локального узла задайте `LOCAL_AGENT_TOKEN` случайной строкой от 24 байт и передайте её локальному агенту в `AGENT_TOKEN`.
+При первом запуске используйте `INITIAL_ADMIN_PASSWORD` для учётной записи `admin`, затем удалите эту строку из файла. Прежний пользовательский пароль при обновлении не меняется.
 
 Создайте unit-файл `/etc/systemd/system/server-monitor.service`:
 ```bash
@@ -91,8 +154,6 @@ sudo systemctl status server-monitor --no-pager
 ```
 
 ### 4. (Опционально) Reverse-proxy Nginx с HTTPS/WSS
-Если панель выводится на домен (например, `monitor.example.com`), настройте Nginx с поддержкой WebSocket (`/ws/`):
-
 ```nginx
 server {
     listen 80;
@@ -104,47 +165,24 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
     }
 }
 ```
-После настройки домена выпустите TLS-сертификат через `certbot --nginx -d monitor.example.com`, после чего агенты смогут подключаться по `wss://monitor.example.com/ws/agent`.
-
-*(Либо используйте встроенный TLS в Go-сервере, добавив в `server.env` переменные `TLS_CERT_FILE` и `TLS_KEY_FILE`.)*
+Выпустите TLS-сертификат: `sudo certbot --nginx -d monitor.example.com`. Либо задайте `TLS_CERT_FILE` и `TLS_KEY_FILE` в `server.env`.
 
 ---
 
-## Часть 2. Установка агента на контролируемые Linux-серверы
-
-1. Зайдите в веб-панель (`https://monitor.example.com`), авторизуйтесь под пользователем `admin` с заданным при установке паролем и нажмите **«Добавить сервер»**.
-2. Скопируйте сгенерированную команду установки и выполните её на целевом VPS:
-
+## Обслуживание
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install-agent.sh | sudo bash -s -- \
-  -s wss://monitor.example.com/ws/agent \
-  -u <AGENT_UID> \
-  -t <AGENT_TOKEN> \
-  -l <IP_ЦЕЛЕВОГО_СЕРВЕРА>
-```
-
-### Что делает установщик
-- Скачивает автономный статический бинарник `server-agent-linux` в `/usr/local/bin/server-agent`.
-- Записывает параметры подключения в `/etc/server-agent/agent.env` с правами `0600`.
-- Запускает службу от пользователя `server-agent` с правом `CAP_NET_RAW` для учёта трафика. Файловый менеджер и P2P используют относительные пути внутри `/var/lib/server-agent/files`.
-
-### Полезные команды обслуживания
-```bash
-# Статус и логи агента
-sudo systemctl status server-agent --no-pager
+# Статус и логи
+sudo systemctl status server-monitor server-agent --no-pager
+sudo journalctl -u server-monitor -f
 sudo journalctl -u server-agent -f
 
-# Перезапуск после изменения /etc/server-agent/agent.env
+# Перезапуск после изменения env
+sudo systemctl restart server-monitor
 sudo systemctl restart server-agent
-
-# Полное удаление агента с сервера
-sudo systemctl disable --now server-agent
-sudo rm -f /etc/systemd/system/server-agent.service /usr/local/bin/server-agent
-sudo rm -rf /etc/server-agent
-sudo systemctl daemon-reload
 ```

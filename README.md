@@ -48,7 +48,25 @@
 
 ### Linux
 
-См. [инструкцию по установке](deploy/LINUX_SETUP.md).
+Интерактивное меню (автоустановка, ручная настройка сервера, установка агента и удаление):
+```bash
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash
+```
+
+Прямые команды:
+```bash
+# Автоматическая установка сервера + PostgreSQL + локальный агент
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- server --auto
+
+# Ручная настройка сервера
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- server --manual
+
+# Удаление (добавьте --purge для удаления конфигов и БД/файлов)
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- uninstall-server
+curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- uninstall-agent
+```
+
+Подробнее (включая флаги и пошаговую установку без скрипта) — в [инструкции по установке](deploy/LINUX_SETUP.md).
 
 ### Ручной запуск из корня проекта
 
