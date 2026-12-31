@@ -14,6 +14,8 @@ const (
 	MsgFileResult     MessageType = "file_result"
 	MsgP2PListenReady MessageType = "p2p_listen_ready"
 	MsgP2PStatus      MessageType = "p2p_status"
+	MsgP2PStatusAck   MessageType = "p2p_status_ack"
+	MsgP2PStatusQuery MessageType = "p2p_status_query"
 
 	// Server -> Agent
 	MsgServerAck   MessageType = "server_ack"
@@ -206,9 +208,18 @@ type P2PSendRequest struct {
 	CertSHA256   string `json:"cert_sha256"`
 }
 
-// P2PCancelRequest instructs an agent to abort an in-flight P2P transfer.
-type P2PCancelRequest struct {
+// P2PTransferRef identifies a transfer for cancellation or a read-only status query.
+type P2PTransferRef struct {
 	TransferID int64 `json:"transfer_id"`
+}
+
+type P2PCancelRequest = P2PTransferRef
+
+type P2PStatusAck struct {
+	TransferID int64  `json:"transfer_id"`
+	Status     string `json:"status"` // Stored status, including after conflict resolution.
+	Reported   string `json:"reported,omitempty"`
+	Outcome    string `json:"outcome,omitempty"` // saved, duplicate, conflict, ignored
 }
 
 // P2PStatusUpdate reports progress/completion of an Agent-to-Agent transfer.

@@ -123,6 +123,7 @@ type agentConn struct {
 	warning    atomic.Bool
 	protocol2  bool
 	p2pDir     bool
+	p2pAck     bool
 	serverID   int
 	agentUID   string
 	traffic    bool
@@ -268,12 +269,19 @@ func (h *AgentHub) HandleWS() http.HandlerFunc {
 			return
 		}
 
-		conn, err := upgrader.Upgrade(w, r, http.Header{"X-Telemetry-Ack": []string{"1"}})
+		headers := http.Header{"X-Telemetry-Ack": []string{"1"}}
+		p2pAck := r.Header.Get("X-Agent-P2P-Ack") == "1"
+		if p2pAck {
+			headers.Set("X-P2P-Status-Ack", "1")
+		}
+		conn, err := upgrader.Upgrade(w, r, headers)
 		if err != nil {
 			return
 		}
 
-		ac := &agentConn{serverID: serverID, agentUID: uid, conn: conn, traffic: r.Header.Get("X-Agent-Traffic") == "1", protocol2: r.Header.Get("X-Agent-Protocol") == "2", p2pDir: r.Header.Get("X-Agent-P2P-Dir") == "1"}
+		ac := &agentConn{serverID: serverID, agentUID: uid, conn: conn, p2pAck: p2pAck,
+			traffic: r.Header.Get("X-Agent-Traffic") == "1", protocol2: r.Header.Get("X-Agent-Protocol") == "2",
+			p2pDir: r.Header.Get("X-Agent-P2P-Dir") == "1"}
 		h.mu.Lock()
 		if old, exists := h.agents[serverID]; exists {
 			old.conn.Close()
@@ -286,9 +294,7 @@ func (h *AgentHub) HandleWS() http.HandlerFunc {
 		h.latestMu.Unlock()
 		_, _ = h.pool.Exec(context.Background(), `UPDATE agents SET is_connected=true WHERE server_id=$1`, serverID)
 		h.RefreshStatus(context.Background(), serverID)
-		// The receiver may have committed while its WebSocket was disconnected.
-		// Ask it to finish or replay the outcome of an outstanding cancellation.
-		h.retryCancellations(r.Context(), ac)
+		h.reconcileTransfers(r.Context(), ac)
 
 		log.Printf("[ws] agent connected: uid=%s server=%s (id=%d)", uid, serverName, serverID)
 
@@ -359,12 +365,13 @@ func (h *AgentHub) HandleWS() http.HandlerFunc {
 				}
 				continue
 			}
-			h.handleAgentMessage(context.Background(), serverID, serverName, env)
+			h.handleAgentMessage(context.Background(), ac, env)
 		}
 	}
 }
 
-func (h *AgentHub) handleAgentMessage(ctx context.Context, serverID int, serverName string, env shared.Envelope) {
+func (h *AgentHub) handleAgentMessage(ctx context.Context, ac *agentConn, env shared.Envelope) {
+	serverID := ac.serverID
 	b, _ := json.Marshal(env.Payload)
 
 	switch env.Type {
@@ -392,55 +399,41 @@ func (h *AgentHub) handleAgentMessage(ctx context.Context, serverID int, serverN
 		if st.Status != "transferring" && st.Status != "completed" && st.Status != "failed" && st.Status != "cancelled" {
 			return
 		}
-		if st.FileSize < 0 || st.BytesTransferred < 0 || len(st.SHA256) > 64 {
+		if st.TransferID <= 0 || st.FileSize < 0 || st.BytesTransferred < 0 || len(st.SHA256) > 64 {
 			return
 		}
 		if st.EntryType != "" && st.EntryType != "file" && st.EntryType != "dir" {
 			return
 		}
-		_, err := h.pool.Exec(ctx, `WITH changed AS (
-			UPDATE file_transfers SET status=$2, file_size=CASE WHEN $2 IN ('failed','cancelled') THEN file_size ELSE $3 END,
-			bytes_transferred=GREATEST(bytes_transferred, $7),
-			entry_type=CASE WHEN $8<>'' THEN $8 ELSE entry_type END,
-			sha256=CASE WHEN $2 IN ('failed','cancelled') THEN sha256 ELSE $4 END, error_message=$5,
-			completed_at=CASE WHEN $2<>'transferring' THEN now() END
-			WHERE id=$1 AND (
-				(status IN ('pending','transferring') AND (
-					($2='completed' AND target_server_id=$6) OR ($2='transferring' AND source_server_id=$6)
-					OR ($2='failed' AND $6 IN (source_server_id,target_server_id))))
-				OR (status IN ('cancel_requested','cancel_unknown') AND target_server_id=$6
-					AND $2 IN ('completed','cancelled','failed')))
-			RETURNING id,initiated_by,source_server_id,status,cancel_requested_at)
-			INSERT INTO audit_logs(user_id,username,action,target_server_id,details,result)
-			SELECT CASE WHEN changed.status<>'cancelled' THEN initiated_by END,
-				CASE WHEN changed.status='cancelled' THEN 'agent' ELSE COALESCE(u.username,'agent') END,
-				CASE WHEN changed.status='cancelled' THEN 'p2p_cancel' ELSE 'p2p_transfer' END,
-				source_server_id, '№'||changed.id||CASE
-					WHEN changed.status='completed' AND cancel_requested_at IS NOT NULL THEN ' · Завершено до отмены'
-					WHEN changed.status='failed' THEN ' · '||$5 ELSE '' END,
-				CASE WHEN changed.status='failed' THEN 'error' ELSE 'success' END
-			FROM changed LEFT JOIN users u ON u.id=initiated_by WHERE changed.status<>'transferring'`,
-			st.TransferID, st.Status, st.FileSize, st.SHA256, st.Error, serverID, st.BytesTransferred, st.EntryType)
-		if err != nil {
-			log.Printf("[p2p] status update: %v", err)
-		}
+		h.recordP2PStatus(ctx, ac, st)
 	}
 }
 
-func (h *AgentHub) retryCancellations(ctx context.Context, ac *agentConn) {
-	rows, err := h.pool.Query(ctx, `SELECT id FROM file_transfers
-		WHERE target_server_id=$1 AND status IN ('cancel_requested','cancel_unknown')`, ac.serverID)
+func (h *AgentHub) reconcileTransfers(ctx context.Context, ac *agentConn) {
+	rows, err := h.pool.Query(ctx, `SELECT id, status IN ('cancel_requested','cancel_unknown') AS cancelling
+		FROM file_transfers WHERE target_server_id=$1
+		AND status IN ('pending','transferring','result_unknown','cancel_requested','cancel_unknown')`, ac.serverID)
 	if err != nil {
-		log.Printf("[p2p] load cancellations: %v", err)
+		log.Printf("[p2p] load unfinished transfers: %v", err)
 		return
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	type transfer struct {
+		ID         int64
+		Cancelling bool
+	}
+	transfers, err := pgx.CollectRows(rows, pgx.RowToStructByPos[transfer])
 	if err != nil {
-		log.Printf("[p2p] read cancellations: %v", err)
+		log.Printf("[p2p] read unfinished transfers: %v", err)
 		return
 	}
-	for _, id := range ids {
-		if err := ac.writeJSON(shared.Envelope{Type: shared.MsgP2PCancel, Payload: shared.P2PCancelRequest{TransferID: id}}); err != nil {
+	for _, tr := range transfers {
+		kind := shared.MsgP2PStatusQuery
+		if tr.Cancelling {
+			kind = shared.MsgP2PCancel
+		} else if !ac.p2pAck {
+			continue
+		}
+		if err := ac.writeJSON(shared.Envelope{Type: kind, Payload: shared.P2PTransferRef{TransferID: tr.ID}}); err != nil {
 			return
 		}
 	}

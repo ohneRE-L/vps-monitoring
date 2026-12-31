@@ -147,8 +147,9 @@ export interface FileTransferItem {
   sha256: string;
   mode: string;
   status: 'awaiting_approval' | 'pending' | 'transferring' | 'completed' | 'failed' | 'rejected'
-    | 'cancel_requested' | 'cancel_unknown' | 'cancelled';
+    | 'cancel_requested' | 'cancel_unknown' | 'cancelled' | 'result_unknown';
   cancel_requested: boolean;
+  can_cancel: boolean;
   error_message: string;
   rejection_reason?: string;
   initiated_by?: number | null;

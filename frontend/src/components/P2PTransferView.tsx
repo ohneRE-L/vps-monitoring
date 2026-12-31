@@ -15,6 +15,7 @@ const statusLabels: Record<FileTransferItem['status'], string> = {
   transferring: 'Передача',
   cancel_requested: 'Отмена запрошена',
   cancel_unknown: 'Результат отмены неизвестен',
+  result_unknown: 'Результат неизвестен',
   cancelled: 'Отменено',
   completed: 'Завершено',
   failed: 'Ошибка',
@@ -40,6 +41,7 @@ export const P2PTransferView: React.FC<P2PTransferViewProps> = ({ user, servers 
   const [replace, setReplace] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [historyFailed, setHistoryFailed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [busyId, setBusyId] = useState<number>();
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -72,8 +74,9 @@ export const P2PTransferView: React.FC<P2PTransferViewProps> = ({ user, servers 
       }
       setSpeeds(nextSpeeds);
       setTransfers(list);
+      setHistoryFailed(false);
     } catch {
-      if (!signal?.aborted) setError('Не удалось загрузить историю передач');
+      if (!signal?.aborted) setHistoryFailed(true);
     }
   };
 
@@ -221,9 +224,9 @@ export const P2PTransferView: React.FC<P2PTransferViewProps> = ({ user, servers 
         </button>
       </div>
 
-      {error && (
+      {(error || historyFailed) && (
         <div role="alert" className="rounded-lg border border-[var(--status-err-border)] bg-[var(--status-err-soft)] px-4 py-2.5 text-sm text-[var(--status-err)]">
-          {error}
+          {error || 'Не удалось загрузить историю передач'}
         </div>
       )}
       {notice && (
@@ -355,11 +358,6 @@ export const P2PTransferView: React.FC<P2PTransferViewProps> = ({ user, servers 
           </thead>
           <tbody className="divide-y divide-[var(--border-subtle)]">
             {transfers.map((tr) => {
-              const isOwner = tr.initiated_by === user.id;
-              const canCancel =
-                (isAdmin && ['awaiting_approval', 'pending', 'transferring'].includes(tr.status)) ||
-                (isOwner && tr.status === 'awaiting_approval') ||
-                (isOwner && user.role === 'Operator' && ['pending', 'transferring'].includes(tr.status));
               return (
                 <tr key={tr.id}>
                   <td className="px-4 py-3 font-medium text-[var(--text-primary)]">
@@ -430,7 +428,7 @@ export const P2PTransferView: React.FC<P2PTransferViewProps> = ({ user, servers 
                           </button>
                         </>
                       )}
-                      {canCancel && !(isAdmin && tr.status === 'awaiting_approval') && (
+                      {tr.can_cancel && (
                         <button
                           type="button"
                           disabled={busyId === tr.id}

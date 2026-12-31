@@ -543,13 +543,32 @@ func (s *Server) HandleFileOp(w http.ResponseWriter, r *http.Request) {
 
 // --- Agent-to-Agent File Transfer ---
 
+const transferStatusSQL = `CASE
+	WHEN ft.status='cancel_requested' AND ft.cancel_requested_at < now()-interval '60 seconds' THEN 'cancel_unknown'
+	WHEN ft.status IN ('pending','transferring') AND coalesce(ft.last_progress_at,ft.created_at) < now()-interval '2 minutes' THEN 'result_unknown'
+	ELSE ft.status END`
+
+func transferCancelError(u *auth.Claims, initiatedBy *int, status string) (int, string) {
+	if u == nil || (u.Role != "Administrator" && (u.Role != "Operator" || initiatedBy == nil || *initiatedBy != u.UserID)) {
+		return http.StatusForbidden, "Недостаточно прав для отмены этой передачи"
+	}
+	switch status {
+	case "awaiting_approval", "pending", "transferring", "result_unknown":
+		return 0, ""
+	case "cancel_requested", "cancel_unknown":
+		return http.StatusConflict, "Отмена уже запрошена"
+	default:
+		return http.StatusConflict, "Передача уже завершена"
+	}
+}
+
 func (s *Server) HandleListTransfers(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT ft.id, ft.source_server_id, s1.name, ft.target_server_id, s2.name,
 		       ft.source_path, ft.target_path, ft.entry_type, ft.replace_existing,
 		       ft.file_size, ft.bytes_transferred, ft.sha256, ft.mode,
-		       CASE WHEN ft.status='cancel_requested' AND ft.cancel_requested_at < now()-interval '60 seconds'
-		            THEN 'cancel_unknown' ELSE ft.status END,
+		       `+transferStatusSQL+`,
 		       ft.error_message, ft.rejection_reason,
 		       ft.initiated_by, COALESCE(u1.username, ''), COALESCE(u2.username, ''),
 		       ft.created_at, ft.completed_at, ft.approved_at, ft.cancel_requested_at IS NOT NULL
@@ -585,8 +604,10 @@ func (s *Server) HandleListTransfers(w http.ResponseWriter, r *http.Request) {
 		); err != nil {
 			continue
 		}
+		cancelCode, _ := transferCancelError(u, initiatedBy, status)
 		out = append(out, map[string]any{
 			"id":                 tid,
+			"can_cancel":         cancelCode == 0,
 			"source_server_id":   srcID,
 			"source_server_name": srcName,
 			"target_server_id":   dstID,
@@ -625,33 +646,32 @@ func (s *Server) HandleCancelTransfer(w http.ResponseWriter, r *http.Request) {
 	lock.Lock()
 	defer lock.Unlock()
 	var srcID, dstID int
-	var prevStatus string
+	var prevStatus, effectiveStatus string
 	var initiatedBy *int
 	err = s.pool.QueryRow(r.Context(), `
-		SELECT source_server_id, target_server_id, status, initiated_by
-		FROM file_transfers WHERE id=$1
-	`, id).Scan(&srcID, &dstID, &prevStatus, &initiatedBy)
+		SELECT source_server_id, target_server_id, status, initiated_by, `+transferStatusSQL+`
+		FROM file_transfers ft WHERE id=$1
+	`, id).Scan(&srcID, &dstID, &prevStatus, &initiatedBy, &effectiveStatus)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "Передача не найдена")
 		return
 	}
-	isOwner := initiatedBy != nil && *initiatedBy == u.UserID
-	if u.Role != "Administrator" && !isOwner {
-		writeErr(w, http.StatusForbidden, "Недостаточно прав для отмены этой передачи")
+	if code, message := transferCancelError(u, initiatedBy, effectiveStatus); code != 0 {
+		writeErr(w, code, message)
 		return
 	}
 	// Under the dispatch lock, pending means the sender has not been started.
 	// Once dispatched, only the receiver can confirm whether it published the file.
 	ctx := context.WithoutCancel(r.Context())
 	status, result := "cancelled", "success"
-	if prevStatus == "transferring" {
+	if effectiveStatus == "transferring" || effectiveStatus == "result_unknown" {
 		status, result = "cancel_requested", "started"
 	}
 	tag, err := s.pool.Exec(ctx, `
 		WITH changed AS (
 			UPDATE file_transfers SET status=$2::text, cancel_requested_at=now(),
 				completed_at=CASE WHEN $2='cancelled' THEN now() END
-			WHERE id=$1 AND status=$3 AND status IN ('awaiting_approval','pending','transferring')
+			WHERE id=$1 AND status=$3
 			RETURNING id, source_server_id
 		)
 		INSERT INTO audit_logs(user_id, username, action, target_server_id, details, result, ip_address)
@@ -663,7 +683,7 @@ func (s *Server) HandleCancelTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if tag.RowsAffected() == 0 {
-		writeErr(w, http.StatusConflict, "Передача завершена или отмена уже запрошена")
+		writeErr(w, http.StatusConflict, "Статус передачи изменился. Обновите список")
 		return
 	}
 	if prevStatus != "awaiting_approval" {
@@ -676,7 +696,7 @@ func (s *Server) HandleCancelTransfer(w http.ResponseWriter, r *http.Request) {
 			status = "cancel_unknown"
 		}
 	}
-	if prevStatus == "transferring" {
+	if status != "cancelled" {
 		writeJSON(w, http.StatusAccepted, map[string]any{"status": status})
 		return
 	}
@@ -771,7 +791,7 @@ func (s *Server) dispatchTransfer(w http.ResponseWriter, r *http.Request, transf
 		cancelReceiver()
 		return fail("Запрос прерван")
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE file_transfers SET status='transferring' WHERE id=$1 AND status='pending'`, transferID)
+	tag, err := s.pool.Exec(ctx, `UPDATE file_transfers SET status='transferring',last_progress_at=now() WHERE id=$1 AND status='pending'`, transferID)
 	if err != nil || tag.RowsAffected() == 0 {
 		cancelReceiver()
 		if err != nil {
@@ -906,7 +926,7 @@ func (s *Server) HandleApproveTransfer(w http.ResponseWriter, r *http.Request) {
 	}
 	tag, err := s.pool.Exec(r.Context(), `
 		UPDATE file_transfers
-		SET status='pending', replace_existing=$2, approved_by=$3, approved_at=now()
+		SET status='pending', last_progress_at=now(), replace_existing=$2, approved_by=$3, approved_at=now()
 		WHERE id=$1 AND status='awaiting_approval'
 	`, id, replace, u.UserID)
 	if err != nil || tag.RowsAffected() == 0 {

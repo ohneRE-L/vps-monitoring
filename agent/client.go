@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -26,8 +28,14 @@ type AgentClient struct {
 	wakeup     chan struct{}
 	retry      *shared.TelemetryPayload
 	dropped    uint64
-	// Retain the last receiver outcomes for cancellation retries after reconnect.
-	receivedMu sync.Mutex
+	// Progress can be coalesced. Terminal outcomes survive queue pressure
+	// and reconnects until the server confirms the database write.
+	p2pMu     sync.Mutex
+	progress  map[int64]shared.P2PStatusUpdate
+	pending   map[int64]shared.P2PStatusUpdate
+	retryP2P  chan struct{}
+	resultDir string
+	// Keep recent receiver outcomes for explicit status queries.
 	received   [64]shared.P2PStatusUpdate
 	nextResult int
 }
@@ -44,10 +52,16 @@ func NewAgentClient(serverURL, agentUID, agentToken, listenIP string, interval t
 		ring:       NewRingBuffer(512),
 		sendCh:     make(chan shared.Envelope, 64),
 		wakeup:     make(chan struct{}, 1),
+		progress:   make(map[int64]shared.P2PStatusUpdate),
+		pending:    make(map[int64]shared.P2PStatusUpdate),
+		retryP2P:   make(chan struct{}, 1),
 	}
 }
 
-func (a *AgentClient) Run(ctx context.Context) {
+func (a *AgentClient) Run(ctx context.Context) error {
+	if err := a.restoreResults(); err != nil {
+		return err
+	}
 	stopTraffic := a.traffic.start(ctx)
 	defer stopTraffic()
 
@@ -59,7 +73,7 @@ func (a *AgentClient) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		default:
 		}
 
@@ -70,7 +84,7 @@ func (a *AgentClient) Run(ctx context.Context) {
 
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-time.After(backoff):
 			if backoff < 30*time.Second {
 				backoff *= 2
@@ -110,6 +124,7 @@ func (a *AgentClient) connectAndServe(ctx context.Context) error {
 	header.Set("X-Agent-Traffic", "1")
 	header.Set("X-Agent-Protocol", "2")
 	header.Set("X-Agent-P2P-Dir", "1")
+	header.Set("X-Agent-P2P-Ack", "1")
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 10 * time.Second,
@@ -121,6 +136,7 @@ func (a *AgentClient) connectAndServe(ctx context.Context) error {
 	defer conn.Close()
 
 	acknowledge := response.Header.Get("X-Telemetry-Ack") == "1"
+	p2pAck := response.Header.Get("X-P2P-Status-Ack") == "1"
 
 	// Send AgentHello
 	hello := a.collector.HostInfo()
@@ -159,7 +175,7 @@ func (a *AgentClient) connectAndServe(ctx context.Context) error {
 			// Register transfers in WebSocket order so a following cancellation
 			// cannot race ahead of the worker that handles the transfer.
 			switch env.Type {
-			case shared.MsgP2PListen, shared.MsgP2PSend, shared.MsgP2PCancel:
+			case shared.MsgP2PListen, shared.MsgP2PSend, shared.MsgP2PCancel, shared.MsgP2PStatusQuery, shared.MsgP2PStatusAck:
 				a.handleServerMessage(env)
 			default:
 				go a.handleServerMessage(env)
@@ -171,6 +187,11 @@ func (a *AgentClient) connectAndServe(ctx context.Context) error {
 	// sample across reconnects until the server confirms the insert.
 	var awaiting string
 	var deadline <-chan time.Time
+	retry := time.NewTicker(10 * time.Second)
+	defer retry.Stop()
+	if err := a.resendResults(conn, p2pAck); err != nil {
+		return err
+	}
 	for {
 		if a.retry == nil && a.ring.Len() > 0 && len(a.sendCh) == 0 {
 			a.retry, _ = a.ring.Pop()
@@ -207,9 +228,32 @@ func (a *AgentClient) connectAndServe(ctx context.Context) error {
 				awaiting = ""
 				deadline = nil
 			}
+		case <-retry.C:
+			if p2pAck {
+				if err := a.resendResults(conn, true); err != nil {
+					return err
+				}
+			}
+		case <-a.retryP2P:
+			if err := a.resendResults(conn, p2pAck); err != nil {
+				return err
+			}
 		case <-a.wakeup:
+			a.p2pMu.Lock()
+			progress := a.progress
+			a.progress = make(map[int64]shared.P2PStatusUpdate)
+			a.p2pMu.Unlock()
+			for _, st := range progress {
+				if err := writeAgentFrame(conn, shared.Envelope{Type: shared.MsgP2PStatus, Payload: st}); err != nil {
+					return err
+				}
+			}
 		case env := <-a.sendCh:
-			if p, ok := env.Payload.(*shared.TelemetryPayload); ok {
+			if st, ok := env.Payload.(shared.P2PStatusUpdate); ok && st.Status != "transferring" {
+				if err := a.writeResult(conn, st, p2pAck); err != nil {
+					return err
+				}
+			} else if p, ok := env.Payload.(*shared.TelemetryPayload); ok {
 				if err := writeAgentFrame(conn, env); err != nil {
 					a.retry = p
 					return err
@@ -227,7 +271,103 @@ func writeAgentFrame(conn *websocket.Conn, env shared.Envelope) error {
 	return conn.WriteJSON(env)
 }
 
+func (a *AgentClient) reportP2P(st shared.P2PStatusUpdate) {
+	a.p2pMu.Lock()
+	defer a.p2pMu.Unlock()
+	if st.Status == "transferring" {
+		a.progress[st.TransferID] = st
+		select {
+		case a.wakeup <- struct{}{}:
+		default:
+		}
+		return
+	}
+	delete(a.progress, st.TransferID)
+	a.rememberResult(st)
+	a.queueResult(st)
+}
+
+func (a *AgentClient) rememberResult(st shared.P2PStatusUpdate) {
+	a.received[a.nextResult] = st
+	a.nextResult = (a.nextResult + 1) % len(a.received)
+}
+
+// Called with p2pMu held. The channel is a fast path, never the sole copy.
+func (a *AgentClient) queueResult(st shared.P2PStatusUpdate) {
+	if a.resultDir != "" && a.pending[st.TransferID] != st {
+		if err := a.persistResult(st); err != nil {
+			log.Printf("[p2p] persist result %d: %v", st.TransferID, err)
+		}
+	}
+	a.pending[st.TransferID] = st
+	env := shared.Envelope{Type: shared.MsgP2PStatus, Payload: st}
+	select {
+	case a.sendCh <- env:
+		return
+	default:
+	}
+	// Only replace obsolete progress. Preserve unrelated command replies.
+	select {
+	case old := <-a.sendCh:
+		if progress, ok := old.Payload.(shared.P2PStatusUpdate); !ok || progress.Status != "transferring" {
+			a.sendCh <- old
+		}
+	default:
+	}
+	select {
+	case a.sendCh <- env:
+	default:
+		select {
+		case a.retryP2P <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (a *AgentClient) resendResults(conn *websocket.Conn, acknowledge bool) error {
+	a.p2pMu.Lock()
+	results := make([]shared.P2PStatusUpdate, 0, len(a.pending))
+	for _, st := range a.pending {
+		results = append(results, st)
+	}
+	a.p2pMu.Unlock()
+	for _, st := range results {
+		if err := a.writeResult(conn, st, acknowledge); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *AgentClient) writeResult(conn *websocket.Conn, st shared.P2PStatusUpdate, acknowledge bool) error {
+	if err := writeAgentFrame(conn, shared.Envelope{Type: shared.MsgP2PStatus, Payload: st}); err != nil {
+		return err
+	}
+	// A successful socket write is never sufficient to delete a disk record.
+	if !acknowledge && a.resultDir == "" {
+		a.ackResult(st.TransferID, st.Status)
+	}
+	return nil
+}
+
+func (a *AgentClient) ackResult(id int64, status string) {
+	a.p2pMu.Lock()
+	defer a.p2pMu.Unlock()
+	if st, ok := a.pending[id]; ok && st.Status == status {
+		if a.resultDir != "" {
+			err := os.Remove(filepath.Join(a.resultDir, resultName(id)))
+			if err != nil && !os.IsNotExist(err) {
+				log.Printf("[p2p] remove confirmed result %d: %v", id, err)
+				return
+			}
+		}
+		delete(a.pending, id)
+	}
+}
+
 func (a *AgentClient) sendNonBlocking(env shared.Envelope) {
+	a.p2pMu.Lock()
+	defer a.p2pMu.Unlock()
 	select {
 	case a.sendCh <- env:
 	default:
@@ -275,16 +415,7 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 		if err := json.Unmarshal(b, &req); err != nil {
 			return
 		}
-		ready := StartP2PReceiver(req, a.listenIP, func(st shared.P2PStatusUpdate) {
-			a.receivedMu.Lock()
-			a.received[a.nextResult] = st
-			a.nextResult = (a.nextResult + 1) % len(a.received)
-			a.receivedMu.Unlock()
-			a.sendNonBlocking(shared.Envelope{
-				Type:    shared.MsgP2PStatus,
-				Payload: st,
-			})
-		})
+		ready := StartP2PReceiver(req, a.listenIP, a.reportP2P)
 		a.sendNonBlocking(shared.Envelope{
 			Type:      shared.MsgP2PListenReady,
 			RequestID: env.RequestID,
@@ -299,25 +430,39 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 		ctx, done := registerP2P("send", req.TransferID)
 		go func() {
 			defer done()
-			executeP2PSend(ctx, req, func(st shared.P2PStatusUpdate) {
-				a.sendNonBlocking(shared.Envelope{
-					Type:    shared.MsgP2PStatus,
-					Payload: st,
-				})
-			})
+			executeP2PSend(ctx, req, a.reportP2P)
 		}()
 
-	case shared.MsgP2PCancel:
-		var req shared.P2PCancelRequest
+	case shared.MsgP2PStatusAck:
+		var ack shared.P2PStatusAck
+		if json.Unmarshal(b, &ack) != nil {
+			return
+		}
+		switch ack.Outcome {
+		case "conflict", "ignored":
+			// The server recorded a different outcome. Retire only the
+			// report it explicitly processed, never another queued result.
+			a.ackResult(ack.TransferID, ack.Reported)
+		case "", "saved", "duplicate":
+			a.ackResult(ack.TransferID, ack.Status)
+		}
+	case shared.MsgP2PCancel, shared.MsgP2PStatusQuery:
+		var req shared.P2PTransferRef
 		if err := json.Unmarshal(b, &req); err != nil {
 			return
 		}
-		CancelP2P(req.TransferID)
-		a.receivedMu.Lock()
-		defer a.receivedMu.Unlock()
+		if env.Type == shared.MsgP2PCancel {
+			CancelP2P(req.TransferID)
+		}
+		a.p2pMu.Lock()
+		defer a.p2pMu.Unlock()
+		if st, ok := a.pending[req.TransferID]; ok {
+			a.queueResult(st)
+			return
+		}
 		for _, st := range a.received {
 			if st.TransferID == req.TransferID && st.Status != "" {
-				a.sendNonBlocking(shared.Envelope{Type: shared.MsgP2PStatus, Payload: st})
+				a.queueResult(st)
 				break
 			}
 		}

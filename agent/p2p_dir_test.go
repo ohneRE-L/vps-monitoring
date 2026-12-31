@@ -1,10 +1,16 @@
 package main
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"server-monitor/shared"
 )
@@ -138,5 +144,85 @@ func TestP2PReceiverCancelAndReplay(t *testing.T) {
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "old" {
 		t.Fatalf("backup changed: %q (%v)", data, err)
+	}
+}
+
+func TestP2PResultReconnect(t *testing.T) {
+	t.Setenv("AGENT_STATE_DIR", t.TempDir())
+	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	frames := make(chan shared.P2PStatusUpdate, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, http.Header{"X-P2P-Status-Ack": {"1"}})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+		var hello shared.Envelope
+		var result struct {
+			Type    shared.MessageType     `json:"type"`
+			Payload shared.P2PStatusUpdate `json:"payload"`
+		}
+		if conn.ReadJSON(&hello) != nil || conn.ReadJSON(&result) != nil || result.Type != shared.MsgP2PStatus {
+			t.Error("missing terminal result")
+			return
+		}
+		frames <- result.Payload
+		if len(frames) == 2 {
+			// Only the second connection acknowledges the result.
+			_ = conn.WriteJSON(shared.Envelope{Type: shared.MsgP2PStatusAck,
+				Payload: shared.P2PStatusAck{TransferID: result.Payload.TransferID, Status: result.Payload.Status}})
+		}
+	}))
+	defer server.Close()
+	url := "ws" + strings.TrimPrefix(server.URL, "http")
+	start := func(uid string) *AgentClient {
+		t.Helper()
+		c := NewAgentClient(url, uid, "test", "127.0.0.1", time.Second)
+		if err := c.restoreResults(); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	client := start("receiver")
+	want := shared.P2PStatusUpdate{TransferID: 42, Status: "completed", FileSize: 8}
+	client.reportP2P(want)
+	_ = client.connectAndServe(ctx)
+	if len(start("other").pending) != 0 {
+		t.Fatal("result was shared with another agent")
+	}
+	client = start("receiver")
+	if client.pending[want.TransferID] != want {
+		t.Fatal("result lost after restart before acknowledgement")
+	}
+	_ = client.connectAndServe(ctx)
+	if len(frames) != 2 || <-frames != want || <-frames != want {
+		t.Fatal("terminal result was not replayed")
+	}
+	if len(start("receiver").pending) != 0 {
+		t.Fatal("acknowledged result still pending")
+	}
+}
+
+func TestP2PConflictAcknowledgement(t *testing.T) {
+	t.Setenv("AGENT_STATE_DIR", t.TempDir())
+	client := NewAgentClient("", "", "", "127.0.0.1", time.Second)
+	if err := client.restoreResults(); err != nil {
+		t.Fatal(err)
+	}
+	client.reportP2P(shared.P2PStatusUpdate{TransferID: 13, Status: "failed"})
+	ack := shared.P2PStatusAck{TransferID: 13, Status: "completed", Outcome: "conflict", Reported: "cancelled"}
+	client.handleServerMessage(shared.Envelope{Type: shared.MsgP2PStatusAck, Payload: ack})
+	path := filepath.Join(client.resultDir, resultName(13))
+	if _, err := os.Stat(path); err != nil || len(client.pending) != 1 {
+		t.Fatal("acknowledgement cleared a different report")
+	}
+	ack.Reported = "failed"
+	client.handleServerMessage(shared.Envelope{Type: shared.MsgP2PStatusAck, Payload: ack})
+	if _, err := os.Stat(path); !os.IsNotExist(err) || len(client.pending) != 0 {
+		t.Fatal("processed conflict was not retired")
 	}
 }

@@ -178,7 +178,8 @@ func MigrateAndSeed(ctx context.Context, pool *pgxpool.Pool, migrationPath strin
 	if _, err = tx.Exec(ctx, `
 		UPDATE agents SET is_connected=false WHERE is_connected;
 		UPDATE servers SET status='offline' WHERE status<>'offline';
-		UPDATE file_transfers SET status='cancel_unknown' WHERE status='cancel_requested'
+		UPDATE file_transfers SET status='cancel_unknown' WHERE status='cancel_requested';
+		UPDATE file_transfers SET status='result_unknown' WHERE status IN ('pending','transferring')
 	`); err != nil {
 		return err
 	}

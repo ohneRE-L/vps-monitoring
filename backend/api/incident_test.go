@@ -312,6 +312,36 @@ func TestAuditAvailabilityAndCancel(t *testing.T) {
 		t.Fatalf("unexpected availability: %s", avRW.Body.String())
 	}
 
+	// A stale transfer remains cancellable before and after a restart.
+	if _, err := pool.Exec(ctx, `UPDATE file_transfers SET last_progress_at=now()-interval '3 minutes' WHERE id=$1`, trID); err != nil {
+		t.Fatal(err)
+	}
+	checkCancel := func(want bool) {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/api/transfers", nil)
+		r.Header.Set("Authorization", "Bearer "+login.Token)
+		w := httptest.NewRecorder()
+		auth.Middleware(secret, pool)(http.HandlerFunc(s.HandleListTransfers)).ServeHTTP(w, r)
+		var transfers []struct {
+			ID        int64  `json:"id"`
+			Status    string `json:"status"`
+			CanCancel bool   `json:"can_cancel"`
+		}
+		if json.Unmarshal(w.Body.Bytes(), &transfers) != nil {
+			t.Fatalf("unexpected cancel permission: %s", w.Body.String())
+		}
+		for _, tr := range transfers {
+			if tr.ID == trID && tr.CanCancel == want && (!want || tr.Status == "result_unknown") {
+				return
+			}
+		}
+		t.Fatalf("unexpected cancel permission for transfer %d: %s", trID, w.Body.String())
+	}
+	checkCancel(true)
+	if err := db.MigrateAndSeed(ctx, pool, "../../migrations/001_init.sql", db.SeedConfig{AdminPassword: "local-test-only", LocalToken: db.DemoToken}); err != nil {
+		t.Fatal(err)
+	}
+	checkCancel(true)
 	// Cancel transfer and reject second cancel.
 	if r := call("POST", "/api/transfers/cancel", strconv.FormatInt(trID, 10), ""); r.Code != 202 || !strings.Contains(r.Body.String(), "cancel_unknown") {
 		t.Fatalf("cancel transfer: %d %s", r.Code, r.Body.String())
@@ -319,6 +349,7 @@ func TestAuditAvailabilityAndCancel(t *testing.T) {
 	if r := call("POST", "/api/transfers/cancel", strconv.FormatInt(trID, 10), ""); r.Code != 409 {
 		t.Fatalf("expected 409 on double cancel: %d", r.Code)
 	}
+	checkCancel(false)
 }
 
 func TestTransferApprovalWorkflow(t *testing.T) {
@@ -408,13 +439,16 @@ func TestTransferApprovalWorkflow(t *testing.T) {
 		hub.HandleWS()(w, r)
 	}))
 	defer agentServer.Close()
-	connect := func(uid string) *websocket.Conn {
+	connect := func(uid string, acknowledge bool) *websocket.Conn {
 		t.Helper()
 		headers := http.Header{}
 		headers.Set("X-Agent-UID", uid)
 		headers.Set("X-Agent-Token", db.DemoToken)
 		headers.Set("X-Agent-Protocol", "2")
 		headers.Set("X-Agent-P2P-Dir", "1")
+		if acknowledge {
+			headers.Set("X-Agent-P2P-Ack", "1")
+		}
 		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(agentServer.URL, "http"), headers)
 		if err != nil {
 			t.Fatal(err)
@@ -422,7 +456,7 @@ func TestTransferApprovalWorkflow(t *testing.T) {
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		return conn
 	}
-	src, dst := connect("vps-local-01"), connect("test-destination")
+	src, dst := connect("vps-local-01", false), connect("test-destination", false)
 	defer func() {
 		src.Close()
 		dst.Close()
@@ -571,7 +605,7 @@ func TestTransferApprovalWorkflow(t *testing.T) {
 			if err := pool.QueryRow(ctx, `SELECT status FROM file_transfers WHERE id=$1`, active).Scan(&st); err != nil || st != "cancel_unknown" {
 				t.Fatalf("receiver disconnected: %s (%v)", st, err)
 			}
-			dst = connect("test-destination")
+			dst = connect("test-destination", false)
 			retry := read(dst, shared.MsgP2PCancel)
 			var req shared.P2PCancelRequest
 			data, _ := json.Marshal(retry.Payload)
@@ -614,6 +648,111 @@ func TestTransferApprovalWorkflow(t *testing.T) {
 		var successes int
 		if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_logs WHERE action='p2p_cancel' AND result='success' AND details='№'||$1::bigint`, active).Scan(&successes); err != nil || (successes == 1) != (outcome == "cancelled") {
 			t.Fatalf("incorrect cancellation audit for %s: %d (%v)", outcome, successes, err)
+		}
+	}
+
+	// Reconnect after a restart. The receiver can replay a completed transfer
+	// without starting another copy or generating duplicate audit entries.
+	dst.Close()
+	<-closed
+	if err := db.MigrateAndSeed(ctx, pool, "../../migrations/001_init.sql", db.SeedConfig{AdminPassword: "local-test-only", LocalToken: db.DemoToken}); err != nil {
+		t.Fatal(err)
+	}
+	dst = connect("test-destination", true)
+	var queries [3]shared.P2PTransferRef
+	for i := range queries {
+		query := read(dst, shared.MsgP2PStatusQuery)
+		data, _ := json.Marshal(query.Payload)
+		if json.Unmarshal(data, &queries[i]) != nil || queries[i].TransferID == 0 {
+			t.Fatalf("unexpected status query: %s", data)
+		}
+	}
+	for _, ref := range queries {
+		result := shared.P2PStatusUpdate{TransferID: ref.TransferID, Status: "completed", FileSize: 8, BytesTransferred: 8}
+		for retry := 0; retry < 2; retry++ {
+			if err := dst.WriteJSON(shared.Envelope{Type: shared.MsgP2PStatus, Payload: result}); err != nil {
+				t.Fatal(err)
+			}
+			ack := read(dst, shared.MsgP2PStatusAck)
+			var confirmed shared.P2PStatusAck
+			data, _ := json.Marshal(ack.Payload)
+			if json.Unmarshal(data, &confirmed) != nil || confirmed.TransferID != ref.TransferID || confirmed.Status != "completed" {
+				t.Fatalf("unexpected acknowledgement: %s", data)
+			}
+		}
+		var count int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_logs WHERE action='p2p_transfer' AND result='success' AND details='№'||$1::bigint`, ref.TransferID).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("duplicate or missing terminal audit: %d (%v)", count, err)
+		}
+	}
+
+	src.Close()
+	<-closed
+	src = connect("vps-local-01", true)
+	report := func(conn *websocket.Conn, update shared.P2PStatusUpdate, status, outcome string) {
+		t.Helper()
+		if err := conn.WriteJSON(shared.Envelope{Type: shared.MsgP2PStatus, Payload: update}); err != nil {
+			t.Fatal(err)
+		}
+		if update.Status == "transferring" {
+			return
+		}
+		var ack shared.P2PStatusAck
+		data, _ := json.Marshal(read(conn, shared.MsgP2PStatusAck).Payload)
+		if json.Unmarshal(data, &ack) != nil || ack.TransferID != update.TransferID ||
+			ack.Status != status || ack.Outcome != outcome || ack.Reported != update.Status {
+			t.Fatalf("unexpected status acknowledgement: %s", data)
+		}
+	}
+	for _, senderFirst := range []bool{true, false} {
+		var transfer int64
+		if err := pool.QueryRow(ctx, `INSERT INTO file_transfers(source_server_id,target_server_id,source_path,target_path,status,
+			file_size,bytes_transferred,last_progress_at) VALUES (1,2,'a','b','result_unknown',1000,600,now()-interval '3 minutes')
+			RETURNING id`).Scan(&transfer); err != nil {
+			t.Fatal(err)
+		}
+		failed := shared.P2PStatusUpdate{TransferID: transfer, Status: "failed", Error: "connection lost"}
+		completed := shared.P2PStatusUpdate{TransferID: transfer, Status: "completed", FileSize: 1000, BytesTransferred: 1000}
+		if senderFirst {
+			report(src, failed, "failed", "saved")
+			report(dst, completed, "completed", "conflict")
+		} else {
+			report(dst, completed, "completed", "saved")
+			report(src, failed, "completed", "conflict")
+			report(src, failed, "completed", "conflict")
+		}
+		read(dst, shared.MsgP2PStatusQuery)
+		report(dst, completed, "completed", "duplicate")
+		var conflicts, successes int
+		var received int64
+		if err := pool.QueryRow(ctx, `SELECT status, error_message, bytes_transferred,
+			(SELECT count(*) FROM audit_logs WHERE action='p2p_conflict' AND details LIKE '№'||ft.id||' · %'),
+			(SELECT count(*) FROM audit_logs WHERE action='p2p_transfer' AND result='success' AND details='№'||ft.id)
+			FROM file_transfers ft WHERE id=$1`, transfer).Scan(&st, &reason, &received, &conflicts, &successes); err != nil ||
+			st != "completed" || reason != "" || received != 1000 || conflicts != 1 || successes != 1 {
+			t.Fatalf("incorrect conflict resolution: %s %s %d %d %d (%v)", st, reason, received, conflicts, successes, err)
+		}
+	}
+
+	var stalled int64
+	if err := pool.QueryRow(ctx, `INSERT INTO file_transfers(source_server_id,target_server_id,source_path,target_path,status,
+		file_size,bytes_transferred,last_progress_at) VALUES (1,2,'a','b','result_unknown',1000,600,now()-interval '3 minutes')
+		RETURNING id`).Scan(&stalled); err != nil {
+		t.Fatal(err)
+	}
+	for _, bytes := range []int64{400, 600, 700} {
+		report(src, shared.P2PStatusUpdate{TransferID: stalled, Status: "transferring", FileSize: 1000, BytesTransferred: bytes}, "", "")
+		// A terminal message on the same connection provides an ordering barrier.
+		report(src, shared.P2PStatusUpdate{TransferID: queries[0].TransferID, Status: "failed"}, "completed", "conflict")
+		var stored int64
+		var fresh bool
+		if err := pool.QueryRow(ctx, `SELECT status, bytes_transferred, last_progress_at>now()-interval '10 seconds'
+			FROM file_transfers WHERE id=$1`, stalled).Scan(&st, &stored, &fresh); err != nil {
+			t.Fatal(err)
+		}
+		if bytes <= 600 && (st != "result_unknown" || fresh || stored != 600) ||
+			bytes > 600 && (st != "transferring" || !fresh || stored != bytes) {
+			t.Fatalf("progress %d: status=%s bytes=%d fresh=%t", bytes, st, stored, fresh)
 		}
 	}
 }

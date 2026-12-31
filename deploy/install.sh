@@ -252,6 +252,13 @@ EOF
   fi
 }
 
+# Debian/Ubuntu peer authentication uses the socket for the same port as
+# DATABASE_URL. Ignore inherited libpq settings and the default cluster.
+local_psql() {
+  runuser -u postgres -- env -i PATH=/usr/bin:/bin psql -X -At -v ON_ERROR_STOP=1 \
+    -h /var/run/postgresql -p 5432 -U postgres -d postgres "$@"
+}
+
 # The marker is written only on fresh provisioning. Existing installations
 # may share the same database names, so their ownership cannot be inferred.
 database_identity() {
@@ -265,10 +272,11 @@ database_identity() {
       ;;
     local)
       local ids
-      ids="$(runuser -u postgres -- psql -X -At -d postgres -v ON_ERROR_STOP=1 -c "
-        SELECT d.oid || ' ' || r.oid FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba
+      ids="$(local_psql -c "
+        SELECT c.system_identifier || ' ' || d.oid || ' ' || r.oid
+        FROM pg_control_system() c, pg_database d JOIN pg_roles r ON r.oid=d.datdba
         WHERE d.datname='server_monitor' AND r.rolname='monitor'")" || return 1
-      [[ "$ids" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+      [[ "$ids" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]] || return 1
       printf 'local %s\n' "$ids"
       ;;
     *) return 1 ;;
@@ -451,14 +459,14 @@ HELP
         fi
         systemctl enable --now postgresql
         local existing
-        existing="$(runuser -u postgres -- psql -X -At -d postgres -v ON_ERROR_STOP=1 -c "
+        existing="$(local_psql -c "
           SELECT EXISTS(SELECT FROM pg_roles WHERE rolname='monitor')
               OR EXISTS(SELECT FROM pg_database WHERE datname='server_monitor')")"
         if [ "$existing" != "f" ]; then
           echo "Ошибка: роль monitor или база server_monitor уже существует. Укажите существующую БД в server.env." >&2
           exit 1
         fi
-        runuser -u postgres -- psql -X -d postgres -v ON_ERROR_STOP=1 <<EOF
+        local_psql <<EOF
 CREATE USER monitor WITH PASSWORD '${pg_pass}';
 CREATE DATABASE server_monitor OWNER monitor;
 EOF
@@ -559,6 +567,14 @@ uninstall_server() {
     if [ -f "$DB_OWNER" ]; then
       owner="$(cat "$DB_OWNER")"
       mode="${owner%% *}"
+      if [ "$mode" = local ]; then
+        local dsn
+        dsn="$(sed -n 's/^DATABASE_URL=//p' "$SERVER_ENV")"
+        if [[ ! "$dsn" =~ ^postgres://monitor:[0-9a-f]+@127\.0\.0\.1:5432/server_monitor\?sslmode=disable$ ]]; then
+          echo "Ошибка: параметры подключения к локальной БД изменились." >&2
+          exit 1
+        fi
+      fi
       current="$(database_identity "$mode")" || current=""
     fi
     if [ -z "$current" ] || [ "$current" != "$owner" ]; then
@@ -587,7 +603,17 @@ uninstall_server() {
         docker volume rm "$DB_VOLUME"
         ;;
       local)
-        runuser -u postgres -- psql -X -d postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE server_monitor' -c 'DROP USER monitor'
+        # Recheck on the very connection used for DROP. With ON_ERROR_STOP,
+        # a zero-row \gset aborts before either statement can run.
+        local_psql -v "owner=$owner" <<'SQL'
+SELECT 1 AS verified
+FROM pg_control_system() c, pg_database d JOIN pg_roles r ON r.oid=d.datdba
+WHERE d.datname='server_monitor' AND r.rolname='monitor'
+  AND 'local ' || c.system_identifier || ' ' || d.oid || ' ' || r.oid = :'owner'
+\gset
+DROP DATABASE server_monitor;
+DROP USER monitor;
+SQL
         ;;
     esac
     rm -rf "$SERVER_ENV_DIR" "$APP_DIR"

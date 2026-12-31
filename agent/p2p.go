@@ -560,7 +560,6 @@ func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 			return
 		}
 
-		_, _ = conn.Write([]byte("OK\n"))
 		reportFn(shared.P2PStatusUpdate{
 			TransferID:       req.TransferID,
 			Status:           "completed",
@@ -569,6 +568,7 @@ func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 			BytesTransferred: size,
 			SHA256:           actualHash,
 		})
+		_, _ = conn.Write([]byte("OK\n"))
 	}()
 
 	return shared.P2PListenReady{TransferID: req.TransferID, ListenAddr: listenAddr, CertSHA256: fp}

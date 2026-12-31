@@ -39,6 +39,8 @@ func main() {
 	}
 
 	client := NewAgentClient(*serverURL, *agentUID, *agentToken, *listenIP, *interval)
-	client.Run(ctx)
+	if err := client.Run(ctx); err != nil {
+		log.Fatalf("P2P result storage: %v", err)
+	}
 	log.Println("server-agent stopped cleanly")
 }

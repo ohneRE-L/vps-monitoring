@@ -91,6 +91,8 @@ go run ./backend
 AGENT_TOKEN="$LOCAL_AGENT_TOKEN" go run ./agent -server ws://127.0.0.1:8090/ws/agent -uid vps-local-01
 ```
 
+Агент сохраняет итог каждой P2P-передачи в каталоге `p2p-results` до подтверждения сервера. После перезапуска он повторно отправляет сохранённые статусы. Корневой каталог задаёт `AGENT_STATE_DIR`, по умолчанию используется `STATE_DIRECTORY` службы systemd или `InfraPulse` в каталоге конфигурации пользователя. Храните его отдельно от `AGENT_FILES_DIR`.
+
 Для разработки запустите `npm run dev` в `frontend`. Vite берёт адрес API из `LISTEN_ADDR` процесса или корневого файла `.env`.
 
 ### Установка удалённого агента

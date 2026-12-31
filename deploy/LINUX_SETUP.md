@@ -69,7 +69,7 @@ curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy
 # Удалить агент полностью вместе с файлами и пользователем server-agent
 curl -fsSL https://raw.githubusercontent.com/ohneRE-L/vps-monitoring/main/deploy/install.sh | sudo bash -s -- uninstall-agent --purge
 ```
-Установщик сохраняет тип и идентификаторы созданной БД в `/etc/server-monitor/database.owner`. Если файл отсутствует или идентификаторы изменились, `--purge` прерывается до удаления. Для старых установок используйте `uninstall-server` с сохранением конфигурации и базы. Команда `uninstall-server --purge --keep-db` оставляет БД, но удаляет конфигурацию и каталог приложения. Сохраните параметры подключения перед её запуском.
+Установщик сохраняет тип и идентификаторы созданной БД в `/etc/server-monitor/database.owner`. Для локального PostgreSQL он проверяет `system_identifier` кластера, OID базы и роли, а также адрес подключения из `server.env`. При несовпадении, ошибке чтения, отсутствии файла или старом формате метки `--purge` прерывается до остановки служб. Для старых установок используйте `uninstall-server` с сохранением конфигурации и базы. Команда `uninstall-server --purge --keep-db` оставляет БД, но удаляет конфигурацию и каталог приложения. Сохраните параметры подключения перед её запуском.
 
 Для `install-agent.sh` также доступны флаги `--uninstall` и `--uninstall --purge`.
 
