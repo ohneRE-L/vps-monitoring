@@ -145,8 +145,7 @@ export const ServerDetailView: React.FC<ServerDetailViewProps> = ({
           <div>
             <h1 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">{server.name}</h1>
             <p className="font-mono text-[13px] text-[var(--text-muted)]">
-              {server.hostname || '—'} · {server.ip_address} · {server.os_name} {server.os_version} · Агент v
-              {server.agent_ver || '1.0.0'}
+              {server.hostname || '—'} · {server.ip_address} · {server.os_name} {server.os_version} · Агент {server.agent_ver || '—'}
             </p>
           </div>
         </div>

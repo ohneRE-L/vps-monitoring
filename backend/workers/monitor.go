@@ -89,8 +89,13 @@ func (m *MonitorWorker) RemoveCheck(ctx context.Context, serverID, id int) {
 func (m *MonitorWorker) TriggerAlert(ctx context.Context, serverID int, rule, severity string, val, thresh float64, message string, active bool) {
 	if !active {
 		var previous string
-		err := m.pool.QueryRow(ctx, `UPDATE alerts SET status='resolved',resolved_at=now()
-      WHERE server_id=$1 AND rule_name=$2 AND resolved_at IS NULL AND status<>'resolved' RETURNING message`, serverID, rule).Scan(&previous)
+		var reason string
+		if strings.HasPrefix(rule, "low_disk_") {
+			reason = message
+		}
+		err := m.pool.QueryRow(ctx, `UPDATE alerts SET status='resolved',resolved_at=now(),
+			message=CASE WHEN $3::text='' THEN message ELSE message || ' · ' || $3 END
+      WHERE server_id=$1 AND rule_name=$2 AND resolved_at IS NULL AND status<>'resolved' RETURNING message`, serverID, rule, reason).Scan(&previous)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return
 		}
@@ -100,6 +105,9 @@ func (m *MonitorWorker) TriggerAlert(ctx context.Context, serverID int, rule, se
 		}
 		m.clients.Broadcast(shared.Envelope{Type: shared.MsgLiveAlert, Payload: map[string]any{"server_id": serverID, "status": "resolved"}})
 		recovery := "Восстановление · " + previous
+		if reason != "" {
+			recovery = "Наблюдение завершено · " + previous
+		}
 		if rule == "agent_offline" && message != "" {
 			recovery = message
 		}
@@ -113,6 +121,19 @@ func (m *MonitorWorker) TriggerAlert(ctx context.Context, serverID int, rule, se
 		return
 	}
 	defer tx.Rollback(ctx)
+	if rule == "agent_offline" {
+		// A delayed disconnect callback must not open an incident after
+		// a replacement connection has already reported recovery.
+		var connected bool
+		err := tx.QueryRow(ctx, `SELECT is_connected FROM agents WHERE server_id=$1 FOR UPDATE`, serverID).Scan(&connected)
+		if errors.Is(err, pgx.ErrNoRows) || connected {
+			return
+		}
+		if err != nil {
+			log.Printf("[alerts] connection state: %v", err)
+			return
+		}
+	}
 	var id int64
 	var status string
 	var sample *shared.TelemetryPayload

@@ -29,12 +29,32 @@ type Collector struct {
 	processCount    int
 	self            shared.ProcessInfo
 	pool            sync.Pool
-	prevNetRx       uint64
-	prevNetTx       uint64
-	prevDiskRd      uint64
-	prevDiskWr      uint64
-	prevTime        time.Time
-	initialized     bool
+	networkRates    ioCounters
+	diskRates       ioCounters
+}
+
+// Each counter pair has its own last successful observation. A failed
+// read must not reset the baseline or shorten the measurement interval.
+type ioCounters struct {
+	at            time.Time
+	read, written uint64
+}
+
+func (c *ioCounters) rates(now time.Time, read, written uint64) (float64, float64) {
+	prev := *c
+	*c = ioCounters{at: now, read: read, written: written}
+	dt := now.Sub(prev.at).Seconds()
+	if prev.at.IsZero() || dt <= 0.1 {
+		return 0, 0
+	}
+	var rx, tx float64
+	if read >= prev.read {
+		rx = round2(float64(read-prev.read) / dt / (1024 * 1024))
+	}
+	if written >= prev.written {
+		tx = round2(float64(written-prev.written) / dt / (1024 * 1024))
+	}
+	return rx, tx
 }
 
 func NewCollector() *Collector {
@@ -100,7 +120,7 @@ func (c *Collector) HostInfo() shared.AgentHello {
 	}
 
 	return shared.AgentHello{
-		Version:       "1.3.0",
+		Version:       buildVersion(),
 		Hostname:      hostname,
 		OSName:        osName,
 		OSVersion:     osVer,
@@ -154,6 +174,7 @@ func (c *Collector) Collect() *shared.TelemetryPayload {
 		p.DiskPercent = round2(du.UsedPercent)
 	}
 	if parts, err := disk.Partitions(false); err == nil {
+		p.DisksComplete = true
 		seen := make(map[string]bool, len(parts))
 		for _, part := range parts {
 			mp := part.Mountpoint
@@ -172,53 +193,29 @@ func (c *Collector) Collect() *shared.TelemetryPayload {
 					TotalGB:     round2(float64(du.Total) / (1024 * 1024 * 1024)),
 					UsedPercent: round2(du.UsedPercent),
 				})
+			} else {
+				p.DisksComplete = false
 			}
 		}
 	}
 
 	// Disk I/O rates
-	var totalRd, totalWr uint64
-	if ioMap, err := disk.IOCounters(); err == nil {
+	if ioMap, err := disk.IOCounters(); err == nil && len(ioMap) > 0 {
+		var totalRd, totalWr uint64
 		for _, io := range ioMap {
 			totalRd += io.ReadBytes
 			totalWr += io.WriteBytes
 		}
+		p.DiskReadMBps, p.DiskWriteMBps = c.diskRates.rates(now, totalRd, totalWr)
 	}
 
 	// Network I/O rates
-	var totalRx, totalTx, rxPkts, txPkts uint64
 	if netCounters, err := net.IOCounters(false); err == nil && len(netCounters) > 0 {
-		totalRx = netCounters[0].BytesRecv
-		totalTx = netCounters[0].BytesSent
-		rxPkts = netCounters[0].PacketsRecv
-		txPkts = netCounters[0].PacketsSent
+		n := netCounters[0]
+		p.NetRxPackets = n.PacketsRecv
+		p.NetTxPackets = n.PacketsSent
+		p.NetRxMBps, p.NetTxMBps = c.networkRates.rates(now, n.BytesRecv, n.BytesSent)
 	}
-	p.NetRxPackets = rxPkts
-	p.NetTxPackets = txPkts
-
-	if c.initialized {
-		dt := now.Sub(c.prevTime).Seconds()
-		if dt > 0.1 {
-			if totalRx >= c.prevNetRx {
-				p.NetRxMBps = round2(float64(totalRx-c.prevNetRx) / dt / (1024 * 1024))
-			}
-			if totalTx >= c.prevNetTx {
-				p.NetTxMBps = round2(float64(totalTx-c.prevNetTx) / dt / (1024 * 1024))
-			}
-			if totalRd >= c.prevDiskRd {
-				p.DiskReadMBps = round2(float64(totalRd-c.prevDiskRd) / dt / (1024 * 1024))
-			}
-			if totalWr >= c.prevDiskWr {
-				p.DiskWriteMBps = round2(float64(totalWr-c.prevDiskWr) / dt / (1024 * 1024))
-			}
-		}
-	}
-	c.prevNetRx = totalRx
-	c.prevNetTx = totalTx
-	c.prevDiskRd = totalRd
-	c.prevDiskWr = totalWr
-	c.prevTime = now
-	c.initialized = true
 
 	// Uptime & Processes
 	if up, err := host.Uptime(); err == nil {

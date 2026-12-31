@@ -152,6 +152,8 @@ CREATE TABLE IF NOT EXISTS gateway_settings (
     alert_email TEXT NOT NULL
 );
 ALTER TABLE metrics ADD COLUMN IF NOT EXISTS sample_id TEXT;
+ALTER TABLE metrics ADD COLUMN IF NOT EXISTS processed BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE metrics ADD COLUMN IF NOT EXISTS partition_usage JSONB;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_metric_sample ON metrics(server_id,sample_id) WHERE sample_id IS NOT NULL;
 ALTER TABLE alerts ADD COLUMN IF NOT EXISTS acknowledged_by TEXT;
 ALTER TABLE alerts ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ;

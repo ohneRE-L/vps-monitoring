@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -30,13 +31,15 @@ type AgentClient struct {
 	dropped    uint64
 	// Progress can be coalesced. Terminal outcomes survive queue pressure
 	// and reconnects until the server confirms the database write.
-	p2pMu      sync.Mutex
-	progress   map[int64]shared.P2PStatusUpdate
-	pending    map[int64]shared.P2PStatusUpdate
-	unsaved    map[int64]struct{}
-	writeRetry *time.Timer
-	retryP2P   chan struct{}
-	resultDir  string
+	p2pMu           sync.Mutex
+	reservedReplies int
+	fileInFlight    bool
+	progress        map[int64]shared.P2PStatusUpdate
+	pending         map[int64]shared.P2PStatusUpdate
+	unsaved         map[int64]struct{}
+	writeRetry      *time.Timer
+	retryP2P        chan struct{}
+	resultDir       string
 	// Keep recent receiver outcomes for explicit status queries.
 	received   [64]shared.P2PStatusUpdate
 	nextResult int
@@ -62,8 +65,14 @@ func NewAgentClient(serverURL, agentUID, agentToken, listenIP string, interval t
 }
 
 func (a *AgentClient) Run(ctx context.Context) error {
+	if a.interval <= 0 || a.interval > 20*time.Second {
+		return fmt.Errorf("интервал сбора должен быть больше нуля и не превышать 20 секунд")
+	}
 	if err := a.restoreResults(); err != nil {
 		return err
+	}
+	if err := recoverDirSwaps(a.resultDir); err != nil {
+		return fmt.Errorf("recover P2P directories: %w", err)
 	}
 	stopTraffic := a.traffic.start(ctx)
 	defer stopTraffic()
@@ -156,6 +165,9 @@ func (a *AgentClient) connectAndServe(ctx context.Context) error {
 
 	errCh := make(chan error, 1)
 	acks := make(chan string, 1)
+	busy := make(chan shared.Envelope)
+	session, cancel := context.WithCancel(ctx)
+	defer cancel()
 	// Reader loop (commands, file manager ops, P2P directives)
 	go func() {
 		for {
@@ -175,13 +187,13 @@ func (a *AgentClient) connectAndServe(ctx context.Context) error {
 				}
 				continue
 			}
-			// Register transfers in WebSocket order so a following cancellation
-			// cannot race ahead of the worker that handles the transfer.
-			switch env.Type {
-			case shared.MsgP2PListen, shared.MsgP2PSend, shared.MsgP2PCancel, shared.MsgP2PStatusQuery, shared.MsgP2PStatusAck:
-				a.handleServerMessage(env)
-			default:
-				go a.handleServerMessage(env)
+			if !a.handleServerMessage(env) {
+				// Backpressure the reader without starting another worker.
+				select {
+				case busy <- shared.Envelope{Type: shared.MsgRequestBusy, RequestID: env.RequestID}:
+				case <-session.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -251,7 +263,16 @@ func (a *AgentClient) connectAndServe(ctx context.Context) error {
 					return err
 				}
 			}
+		case env := <-busy:
+			if err := writeAgentFrame(conn, env); err != nil {
+				return err
+			}
 		case env := <-a.sendCh:
+			if env.Type == shared.MsgFileResult {
+				a.p2pMu.Lock()
+				a.fileInFlight = false
+				a.p2pMu.Unlock()
+			}
 			if st, ok := env.Payload.(shared.P2PStatusUpdate); ok && st.Status != "transferring" {
 				if err := a.writeResult(conn, st, p2pAck); err != nil {
 					return err
@@ -303,6 +324,10 @@ func (a *AgentClient) queueResult(st shared.P2PStatusUpdate) {
 	}
 	a.pending[st.TransferID] = st
 	env := shared.Envelope{Type: shared.MsgP2PStatus, Payload: st}
+	if a.reservedReplies > 0 && len(a.sendCh)+a.reservedReplies >= cap(a.sendCh) {
+		a.wakeResultRetry()
+		return
+	}
 	select {
 	case a.sendCh <- env:
 		return
@@ -319,10 +344,14 @@ func (a *AgentClient) queueResult(st shared.P2PStatusUpdate) {
 	select {
 	case a.sendCh <- env:
 	default:
-		select {
-		case a.retryP2P <- struct{}{}:
-		default:
-		}
+		a.wakeResultRetry()
+	}
+}
+
+func (a *AgentClient) wakeResultRetry() {
+	select {
+	case a.retryP2P <- struct{}{}:
+	default:
 	}
 }
 
@@ -378,58 +407,74 @@ func (a *AgentClient) ackResult(id int64, status string, missing bool) {
 	}
 }
 
-func (a *AgentClient) sendNonBlocking(env shared.Envelope) {
+// Reserve a reply before starting any work. All producers use p2pMu, so
+// terminal transfer reports cannot consume a reserved slot.
+func (a *AgentClient) reserveReply(file bool) bool {
 	a.p2pMu.Lock()
 	defer a.p2pMu.Unlock()
-	select {
-	case a.sendCh <- env:
-	default:
-		log.Printf("[agent] sendCh full, dropping response %s", env.Type)
+	if a.reservedReplies >= 4 || len(a.sendCh)+a.reservedReplies >= cap(a.sendCh) || (file && a.fileInFlight) {
+		return false
 	}
+	// A single result can hold a full Base64-encoded download. Do not
+	// queue multiple downloads while a slow connection drains the first.
+	if file {
+		a.fileInFlight = true
+	}
+	a.reservedReplies++
+	return true
 }
 
-func (a *AgentClient) handleServerMessage(env shared.Envelope) {
-	b, _ := json.Marshal(env.Payload)
+func (a *AgentClient) reply(env shared.Envelope) {
+	a.p2pMu.Lock()
+	defer a.p2pMu.Unlock()
+	a.reservedReplies--
+	a.sendCh <- env
+}
 
+func (a *AgentClient) sendNonBlocking(env shared.Envelope) bool {
+	if !a.reserveReply(false) {
+		return false
+	}
+	a.reply(env)
+	return true
+}
+
+func (a *AgentClient) handleServerMessage(env shared.Envelope) bool {
+	b, _ := json.Marshal(env.Payload)
 	switch env.Type {
 	case shared.MsgGetTraffic:
 		period, _ := env.Payload.(string)
-		a.sendNonBlocking(shared.Envelope{
+		return a.sendNonBlocking(shared.Envelope{
 			Type: shared.MsgTrafficResult, RequestID: env.RequestID,
 			Payload: a.traffic.snapshot(time.Now(), shared.TrafficWindow(period)),
 		})
 
 	case shared.MsgExecCommand:
 		var req shared.ExecCommandRequest
-		if err := json.Unmarshal(b, &req); err != nil {
-			return
+		if json.Unmarshal(b, &req) != nil || !a.reserveReply(false) {
+			return false
 		}
-		res := ExecCommand(req)
-		a.sendNonBlocking(shared.Envelope{
-			Type:      shared.MsgCommandResult,
-			RequestID: env.RequestID,
-			Payload:   res,
-		})
+		go func() {
+			a.reply(shared.Envelope{Type: shared.MsgCommandResult, RequestID: env.RequestID, Payload: ExecCommand(req)})
+		}()
 
 	case shared.MsgFileOp:
 		var req shared.FileOpRequest
-		if err := json.Unmarshal(b, &req); err != nil {
-			return
+		if json.Unmarshal(b, &req) != nil || !a.reserveReply(true) {
+			return false
 		}
-		res := HandleFileOp(req)
-		a.sendNonBlocking(shared.Envelope{
-			Type:      shared.MsgFileResult,
-			RequestID: env.RequestID,
-			Payload:   res,
-		})
+		go func() {
+			a.reply(shared.Envelope{Type: shared.MsgFileResult, RequestID: env.RequestID, Payload: HandleFileOp(req)})
+		}()
 
 	case shared.MsgP2PListen:
 		var req shared.P2PListenRequest
-		if err := json.Unmarshal(b, &req); err != nil {
-			return
+		if json.Unmarshal(b, &req) != nil || !a.reserveReply(false) {
+			return false
 		}
-		ready := StartP2PReceiver(req, a.listenIP, a.reportP2P)
-		a.sendNonBlocking(shared.Envelope{
+		// Register the receiver before processing a following cancellation.
+		ready := startP2PReceiver(req, a.listenIP, a.reportP2P, a.resultDir)
+		a.reply(shared.Envelope{
 			Type:      shared.MsgP2PListenReady,
 			RequestID: env.RequestID,
 			Payload:   ready,
@@ -438,7 +483,7 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 	case shared.MsgP2PSend:
 		var req shared.P2PSendRequest
 		if err := json.Unmarshal(b, &req); err != nil {
-			return
+			return true
 		}
 		ctx, done := registerP2P("send", req.TransferID)
 		go func() {
@@ -449,7 +494,7 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 	case shared.MsgP2PStatusAck:
 		var ack shared.P2PStatusAck
 		if json.Unmarshal(b, &ack) != nil {
-			return
+			return true
 		}
 		switch ack.Outcome {
 		case "conflict", "ignored", "missing":
@@ -462,7 +507,7 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 	case shared.MsgP2PCancel, shared.MsgP2PStatusQuery:
 		var req shared.P2PTransferRef
 		if err := json.Unmarshal(b, &req); err != nil {
-			return
+			return true
 		}
 		if env.Type == shared.MsgP2PCancel {
 			CancelP2P(req.TransferID)
@@ -471,7 +516,7 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 		defer a.p2pMu.Unlock()
 		if st, ok := a.pending[req.TransferID]; ok {
 			a.queueResult(st)
-			return
+			return true
 		}
 		for _, st := range a.received {
 			if st.TransferID == req.TransferID && st.Status != "" {
@@ -480,4 +525,5 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 			}
 		}
 	}
+	return true
 }

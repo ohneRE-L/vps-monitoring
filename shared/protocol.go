@@ -12,6 +12,7 @@ const (
 	MsgTrafficResult  MessageType = "traffic_result"
 	MsgCommandResult  MessageType = "command_result"
 	MsgFileResult     MessageType = "file_result"
+	MsgRequestBusy    MessageType = "request_busy"
 	MsgP2PListenReady MessageType = "p2p_listen_ready"
 	MsgP2PStatus      MessageType = "p2p_status"
 	MsgP2PStatusAck   MessageType = "p2p_status_ack"
@@ -125,6 +126,7 @@ type TelemetryPayload struct {
 	DiskTotalGB     float64         `json:"disk_total_gb"`
 	DiskPercent     float64         `json:"disk_percent"`
 	Disks           []DiskPartition `json:"disks,omitempty"`
+	DisksComplete   bool            `json:"disks_complete,omitempty"`
 	DiskReadMBps    float64         `json:"disk_read_mbps"`
 	DiskWriteMBps   float64         `json:"disk_write_mbps"`
 	NetRxMBps       float64         `json:"net_rx_mbps"`
@@ -191,21 +193,23 @@ type P2PListenRequest struct {
 
 // P2PListenReady is returned by the target agent with its ephemeral port and TLS cert fingerprint.
 type P2PListenReady struct {
-	Exists     bool   `json:"exists,omitempty"`
-	TransferID int64  `json:"transfer_id"`
-	ListenAddr string `json:"listen_addr"`
-	CertSHA256 string `json:"cert_sha256"`
-	Error      string `json:"error,omitempty"`
+	SupportsPreparation bool   `json:"supports_preparation,omitempty"`
+	Exists              bool   `json:"exists,omitempty"`
+	TransferID          int64  `json:"transfer_id"`
+	ListenAddr          string `json:"listen_addr"`
+	CertSHA256          string `json:"cert_sha256"`
+	Error               string `json:"error,omitempty"`
 }
 
 // P2PSendRequest instructs the source agent to stream a file or directory directly to the target agent over TLS.
 type P2PSendRequest struct {
-	AllowAnyPath bool   `json:"allow_any_path,omitempty"`
-	TransferID   int64  `json:"transfer_id"`
-	SourcePath   string `json:"source_path"`
-	TargetAddr   string `json:"target_addr"`
-	Token        string `json:"token"`
-	CertSHA256   string `json:"cert_sha256"`
+	SupportsPreparation bool   `json:"supports_preparation,omitempty"`
+	AllowAnyPath        bool   `json:"allow_any_path,omitempty"`
+	TransferID          int64  `json:"transfer_id"`
+	SourcePath          string `json:"source_path"`
+	TargetAddr          string `json:"target_addr"`
+	Token               string `json:"token"`
+	CertSHA256          string `json:"cert_sha256"`
 }
 
 // P2PTransferRef identifies a transfer for cancellation or a read-only status query.
@@ -224,6 +228,7 @@ type P2PStatusAck struct {
 
 // P2PStatusUpdate reports progress/completion of an Agent-to-Agent transfer.
 type P2PStatusUpdate struct {
+	Preparing        bool   `json:"preparing,omitempty"`
 	TransferID       int64  `json:"transfer_id"`
 	Status           string `json:"status"` // transferring, completed, failed, cancelled (receiver only)
 	EntryType        string `json:"entry_type,omitempty"`

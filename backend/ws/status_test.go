@@ -1,24 +1,19 @@
 package ws
 
-import (
-	"server-monitor/shared"
-	"testing"
-)
+import "testing"
 
 func TestNodeStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		connected, failed bool
-		metrics           shared.TelemetryPayload
 		want              string
 	}{
-		{"disconnected takes precedence", false, true, shared.TelemetryPayload{CPUPercent: 98}, "offline"},
-		{"check persists across telemetry", true, true, shared.TelemetryPayload{CPUPercent: 2}, "warning"},
-		{"healthy", true, false, shared.TelemetryPayload{MemPercent: 90}, "online"},
-		{"resource threshold", true, false, shared.TelemetryPayload{DiskPercent: 91}, "warning"},
+		{"disconnected takes precedence", false, true, "offline"},
+		{"check or resource warning", true, true, "warning"},
+		{"healthy", true, false, "online"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := nodeStatus(tc.connected, tc.failed, tc.metrics); got != tc.want {
+			if got := nodeStatus(tc.connected, tc.failed); got != tc.want {
 				t.Fatalf("got %s, want %s", got, tc.want)
 			}
 		})

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ import (
 
 func TestP2PDirectoryAndAnyPath(t *testing.T) {
 	base := t.TempDir()
+	t.Setenv("AGENT_STATE_DIR", filepath.Join(base, "state"))
 	srcDir := filepath.Join(base, "src")
 	dstDir := filepath.Join(base, "dst")
 	if err := os.MkdirAll(filepath.Join(srcDir, "nested"), 0755); err != nil {
@@ -113,6 +115,69 @@ func TestP2PDirectoryAndAnyPath(t *testing.T) {
 	got2, err := os.ReadFile(filepath.Join(dstDir, "root.txt"))
 	if err != nil || string(got2) != "updated-root" {
 		t.Fatalf("expected updated-root, got %q err=%v", got2, err)
+	}
+}
+
+func TestP2PDirectoryRecovery(t *testing.T) {
+	// Exit the child without running any defers at the two points where
+	// a non-atomic filesystem can leave a journal behind.
+	if phase := os.Getenv("TEST_P2P_SWAP_PHASE"); phase != "" {
+		client := NewAgentClient("", "receiver", "test", "", time.Second)
+		if err := client.restoreResults(); err != nil {
+			t.Fatal(err)
+		}
+		base := os.Getenv("AGENT_STATE_DIR")
+		s := dirSwap{Target: filepath.Join(base, "target"), Stage: filepath.Join(base, ".infrapulse-dir-test")}
+		if err := s.save(client.resultDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(s.Target, s.backup()); err != nil {
+			t.Fatal(err)
+		}
+		if phase == "published" {
+			if err := os.Rename(s.Stage, s.Target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		os.Exit(23)
+	}
+	for _, phase := range []string{"interrupted", "published"} {
+		t.Run(phase, func(t *testing.T) {
+			base := t.TempDir()
+			t.Setenv("AGENT_STATE_DIR", base)
+			s := dirSwap{Target: filepath.Join(base, "target"), Stage: filepath.Join(base, ".infrapulse-dir-test")}
+			for dir, contents := range map[string]string{s.Target: "old", s.Stage: "new"} {
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "data"), []byte(contents), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			child := exec.Command(os.Args[0], "-test.run=^TestP2PDirectoryRecovery$")
+			child.Env = append(os.Environ(), "TEST_P2P_SWAP_PHASE="+phase)
+			if output, err := child.CombinedOutput(); child.ProcessState == nil || child.ProcessState.ExitCode() != 23 {
+				t.Fatalf("child did not reach %s: %v %s", phase, err, output)
+			}
+			client := NewAgentClient("", "receiver", "test", "", time.Second)
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if err := client.Run(ctx); err != nil {
+				t.Fatal(err)
+			}
+			want := "old"
+			if phase == "published" {
+				want = "new"
+			}
+			if data, err := os.ReadFile(filepath.Join(s.Target, "data")); err != nil || string(data) != want {
+				t.Fatalf("expected %s, got %q: %v", want, data, err)
+			}
+			for _, path := range []string{s.journal(client.resultDir), s.backup(), s.Stage} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("leftover %s: %v", path, err)
+				}
+			}
+		})
 	}
 }
 

@@ -186,9 +186,12 @@ function Build-All {
     if ($LASTEXITCODE -ne 0) { throw "Ошибка сборки агента Linux" }
     Push-Location "$RootDir\frontend"
     try {
-        if (!(Test-Path node_modules)) {
+        $lockHash = (Get-FileHash -LiteralPath 'package-lock.json' -Algorithm SHA256).Hash
+        $installedHash = Get-Content -LiteralPath 'node_modules/.infrapulse-lock' -ErrorAction SilentlyContinue
+        if ($installedHash -ne $lockHash) {
             npm ci
             if ($LASTEXITCODE -ne 0) { throw 'Ошибка установки зависимостей' }
+            Set-Content -LiteralPath 'node_modules/.infrapulse-lock' -Value $lockHash
         }
         npm run build
         if ($LASTEXITCODE -ne 0) { throw 'Ошибка сборки панели' }

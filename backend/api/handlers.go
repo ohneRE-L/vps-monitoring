@@ -6,14 +6,18 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"server-monitor/backend/auth"
@@ -57,7 +61,9 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 }
 
 func (s *Server) audit(ctx context.Context, userID *int, username, action string, serverID *int, targetName, details, result, ip string) {
-	_, err := s.pool.Exec(context.WithoutCancel(ctx), `
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err := s.pool.Exec(ctx, `
 		INSERT INTO audit_logs (user_id, username, action, target_server_id, target_name, details, result, ip_address)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 	`, userID, username, action, serverID, targetName, details, result, ip)
@@ -226,8 +232,15 @@ func (s *Server) HandleCreateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx := r.Context()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		writeErr(w, 500, "Ошибка создания сервера")
+		return
+	}
+	defer tx.Rollback(context.Background())
 	var serverID int
-	err := s.pool.QueryRow(r.Context(), `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO servers (name, ip_address, status) VALUES ($1, $2, 'offline') RETURNING id
 	`, req.Name, req.IPAddress).Scan(&serverID)
 	if err != nil {
@@ -237,9 +250,12 @@ func (s *Server) HandleCreateServer(w http.ResponseWriter, r *http.Request) {
 
 	agentUID := fmt.Sprintf("srv-%d-%s", serverID, randHex(4))
 	rawToken := "agt_" + randHex(16)
-	_, err = s.pool.Exec(r.Context(), `
+	_, err = tx.Exec(ctx, `
 		INSERT INTO agents (server_id, agent_uid, token_hash) VALUES ($1, $2, $3)
 	`, serverID, agentUID, db.HashToken(rawToken))
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -247,6 +263,7 @@ func (s *Server) HandleCreateServer(w http.ResponseWriter, r *http.Request) {
 
 	s.audit(r.Context(), &u.UserID, u.Username, "server_create", &serverID, req.Name,
 		fmt.Sprintf("IP: %s, AgentUID: %s", req.IPAddress, agentUID), "success", auth.ClientIP(r))
+	s.refreshInventory(serverID)
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":          serverID,
@@ -287,11 +304,16 @@ func (s *Server) HandleUpdateServer(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r.Context(), &u.UserID, u.Username, "server_update", &id, name,
 		fmt.Sprintf("IP: %s", ipAddr), "success", auth.ClientIP(r))
+	s.refreshInventory(id)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":         id,
 		"name":       name,
 		"ip_address": ipAddr,
 	})
+}
+
+func (s *Server) refreshInventory(id int) {
+	s.clients.Broadcast(shared.Envelope{Type: shared.MsgServerStatus, Payload: map[string]any{"server_id": id, "refresh": true}})
 }
 
 func (s *Server) HandleDeleteServer(w http.ResponseWriter, r *http.Request) {
@@ -301,14 +323,24 @@ func (s *Server) HandleDeleteServer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid server id")
 		return
 	}
-	var name string
-	_ = s.pool.QueryRow(r.Context(), `SELECT name FROM servers WHERE id = $1`, id).Scan(&name)
-	_, err = s.pool.Exec(r.Context(), `DELETE FROM servers WHERE id = $1`, id)
+	err = pgx.BeginFunc(r.Context(), s.pool, func(tx pgx.Tx) error {
+		var name string
+		if err := tx.QueryRow(r.Context(), `DELETE FROM servers WHERE id=$1 RETURNING name`, id).Scan(&name); err != nil {
+			return err
+		}
+		_, err := tx.Exec(r.Context(), `INSERT INTO audit_logs(user_id,username,action,target_name,details,result,ip_address)
+			VALUES($1,$2,'server_delete',$3,$4,'success',$5)`, u.UserID, u.Username, name, fmt.Sprintf("deleted server id=%d", id), auth.ClientIP(r))
+		return err
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeErr(w, 404, "Сервер уже удалён или не найден")
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r.Context(), &u.UserID, u.Username, "server_delete", nil, name, fmt.Sprintf("deleted server id=%d", id), "success", auth.ClientIP(r))
+	s.refreshInventory(id)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -367,13 +399,26 @@ func (s *Server) HandleCreateCheck(w http.ResponseWriter, r *http.Request) {
 		Target    string `json:"target"`
 		Port      int    `json:"port"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Target == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Target) == "" {
 		writeErr(w, http.StatusBadRequest, "invalid check payload")
 		return
 	}
 	var cid int
-	if req.CheckType == "service" && !shared.ValidServiceName(req.Target) {
-		writeErr(w, 400, "Некорректное имя службы")
+	req.Target = strings.TrimSpace(req.Target)
+	switch req.CheckType {
+	case "tcp":
+		if req.Port < 1 || req.Port > 65535 {
+			writeErr(w, 400, "Укажите TCP-порт от 1 до 65535")
+			return
+		}
+	case "service":
+		if !shared.ValidServiceName(req.Target) {
+			writeErr(w, 400, "Некорректное имя службы")
+			return
+		}
+	case "http", "icmp":
+	default:
+		writeErr(w, 400, "Неизвестный тип проверки")
 		return
 	}
 	err = s.pool.QueryRow(r.Context(), `
@@ -472,14 +517,18 @@ func (s *Server) HandleExecCommand(w http.ResponseWriter, r *http.Request) {
 		},
 	}, 35*time.Second)
 	if err != nil {
-		s.audit(r.Context(), &u.UserID, u.Username, "exec_command", &id, srvName, details, "error", auth.ClientIP(r))
+		status := "error"
+		if errors.Is(err, ws.ErrOutcomeUnknown) {
+			status = "unknown"
+		}
+		s.audit(r.Context(), &u.UserID, u.Username, "exec_command", &id, srvName, details, status, auth.ClientIP(r))
 		writeErr(w, 502, err.Error())
 		return
 	}
 	var result shared.ExecCommandResult
 	if !decodeAgentResponse(resp, shared.MsgCommandResult, &result) {
-		s.audit(r.Context(), &u.UserID, u.Username, "exec_command", &id, srvName, details, "error", auth.ClientIP(r))
-		writeErr(w, 502, "Некорректный ответ агента")
+		s.audit(r.Context(), &u.UserID, u.Username, "exec_command", &id, srvName, details, "unknown", auth.ClientIP(r))
+		writeErr(w, 502, ws.ErrOutcomeUnknown.Error())
 		return
 	}
 	status := "success"
@@ -527,6 +576,9 @@ func (s *Server) HandleFileOp(w http.ResponseWriter, r *http.Request) {
 	if !valid || !result.OK || result.Error != "" {
 		status = "error"
 	}
+	if !valid && (err == nil || errors.Is(err, ws.ErrOutcomeUnknown)) {
+		status = "unknown"
+	}
 	if req.Op != "list" || status != "success" {
 		s.audit(r.Context(), &u.UserID, u.Username, action, &id, srvName, req.Path, status, auth.ClientIP(r))
 	}
@@ -534,7 +586,7 @@ func (s *Server) HandleFileOp(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeErr(w, 502, err.Error())
 		} else {
-			writeErr(w, 502, "Некорректный ответ агента")
+			writeErr(w, 502, ws.ErrOutcomeUnknown.Error())
 		}
 		return
 	}
@@ -577,7 +629,11 @@ func (s *Server) HandleListTransfers(w http.ResponseWriter, r *http.Request) {
 		JOIN servers s2 ON s2.id = ft.target_server_id
 		LEFT JOIN users u1 ON u1.id = ft.initiated_by
 		LEFT JOIN users u2 ON u2.id = ft.approved_by
-		ORDER BY CASE WHEN ft.status = 'awaiting_approval' THEN 0 ELSE 1 END, ft.created_at DESC LIMIT 50
+		WHERE ft.status IN ('awaiting_approval','pending','transferring','result_unknown','cancel_requested','cancel_unknown')
+		   OR ft.id IN (SELECT id FROM file_transfers
+			WHERE status NOT IN ('awaiting_approval','pending','transferring','result_unknown','cancel_requested','cancel_unknown')
+			ORDER BY created_at DESC, id DESC LIMIT 50)
+		ORDER BY CASE WHEN ft.status = 'awaiting_approval' THEN 0 ELSE 1 END, ft.created_at DESC, ft.id DESC
 	`)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -804,12 +860,13 @@ func (s *Server) dispatchTransfer(w http.ResponseWriter, r *http.Request, transf
 	if err := s.hub.SendOneWay(srcID, shared.Envelope{
 		Type: shared.MsgP2PSend,
 		Payload: shared.P2PSendRequest{
-			TransferID:   transferID,
-			SourcePath:   srcPath,
-			TargetAddr:   ready.ListenAddr,
-			AllowAnyPath: true,
-			Token:        sessionToken,
-			CertSHA256:   ready.CertSHA256,
+			SupportsPreparation: ready.SupportsPreparation,
+			TransferID:          transferID,
+			SourcePath:          srcPath,
+			TargetAddr:          ready.ListenAddr,
+			AllowAnyPath:        true,
+			Token:               sessionToken,
+			CertSHA256:          ready.CertSHA256,
 		},
 	}); err != nil {
 		cancelReceiver()
@@ -950,10 +1007,14 @@ func (s *Server) HandleRejectTransfer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Reason string `json:"reason"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "Некорректная причина отклонения")
+		return
+	}
 	reason := strings.TrimSpace(req.Reason)
-	if len(reason) > 300 {
-		reason = reason[:300]
+	if utf8.RuneCountInString(reason) > 300 || strings.ContainsRune(reason, 0) {
+		writeErr(w, 400, "Укажите причину длиной до 300 символов без нулевых символов")
+		return
 	}
 	var srcID int
 	err = s.pool.QueryRow(r.Context(), `
@@ -962,8 +1023,12 @@ func (s *Server) HandleRejectTransfer(w http.ResponseWriter, r *http.Request) {
 		WHERE id=$1 AND status='awaiting_approval'
 		RETURNING source_server_id
 	`, id, u.UserID, reason).Scan(&srcID)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		writeErr(w, http.StatusConflict, "Запрос уже обработан или не найден")
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, "Ошибка сохранения причины отклонения")
 		return
 	}
 	s.audit(r.Context(), &u.UserID, u.Username, "p2p_reject", &srcID, "",
@@ -1197,15 +1262,33 @@ func (s *Server) HandleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx := r.Context()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		writeErr(w, 500, "Ошибка обновления пользователя")
+		return
+	}
+	defer tx.Rollback(context.Background())
+	// All role and activation changes share this lock. Read the user and
+	// count administrators only after any concurrent change has committed.
+	var adminRoleID int
+	if err := tx.QueryRow(ctx, `SELECT id FROM roles WHERE name='Administrator' FOR UPDATE`).Scan(&adminRoleID); err != nil {
+		writeErr(w, 500, "Ошибка проверки роли администратора")
+		return
+	}
 	var targetName, currentRole string
 	var currentActive bool
-	err = s.pool.QueryRow(r.Context(), `
+	err = tx.QueryRow(ctx, `
 		SELECT u.username, r.name, u.is_active
 		FROM users u JOIN roles r ON r.id = u.role_id
-		WHERE u.id = $1
+		WHERE u.id = $1 FOR UPDATE OF u
 	`, id).Scan(&targetName, &currentRole, &currentActive)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, "Ошибка чтения пользователя")
 		return
 	}
 
@@ -1218,7 +1301,19 @@ func (s *Server) HandleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		newActive = *req.IsActive
 	}
 
-	tag, err := s.pool.Exec(r.Context(), `
+	if currentActive && currentRole == "Administrator" && (!newActive || newRole != currentRole) {
+		var otherAdmin bool
+		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM users WHERE role_id=$1 AND is_active AND id<>$2)`, adminRoleID, id).Scan(&otherAdmin)
+		if err != nil {
+			writeErr(w, 500, "Ошибка проверки администраторов")
+			return
+		}
+		if !otherAdmin {
+			writeErr(w, http.StatusConflict, "Нельзя отключить или понизить последнего активного администратора")
+			return
+		}
+	}
+	tag, err := tx.Exec(ctx, `
 		WITH updated AS (UPDATE users
 		SET role_id = (SELECT id FROM roles WHERE name = $2),
 		    is_active = $3
@@ -1226,8 +1321,16 @@ func (s *Server) HandleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		RETURNING id), revoked AS (DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM updated))
 		SELECT id FROM updated
 	`, id, newRole, newActive)
-	if err != nil || tag.RowsAffected() == 0 {
+	if err != nil {
+		writeErr(w, 500, "Ошибка обновления пользователя")
+		return
+	}
+	if tag.RowsAffected() == 0 {
 		writeErr(w, http.StatusBadRequest, "invalid role or update failed")
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeErr(w, 500, "Ошибка сохранения пользователя")
 		return
 	}
 
@@ -1253,7 +1356,7 @@ func parseAuditTime(raw string, endOfDay bool) (time.Time, bool) {
 	if t, err := time.Parse(time.RFC3339, raw); err == nil {
 		return t, true
 	}
-	if t, err := time.Parse("2006-01-02", raw); err == nil {
+	if t, err := time.ParseInLocation("2006-01-02", raw, time.Local); err == nil {
 		if endOfDay {
 			return t.AddDate(0, 0, 1), true
 		}
@@ -1277,7 +1380,7 @@ func (s *Server) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		conds = append(conds, fmt.Sprintf("(username ILIKE $%d OR action ILIKE $%d OR target_name ILIKE $%d OR details ILIKE $%d OR ip_address ILIKE $%d)", p, p, p, p, p))
 	}
 	if res := q.Get("result"); res != "" {
-		if res != "success" && res != "denied" && res != "error" && res != "started" {
+		if res != "success" && res != "denied" && res != "error" && res != "started" && res != "unknown" {
 			writeErr(w, http.StatusBadRequest, "invalid result filter")
 			return
 		}
@@ -1323,9 +1426,7 @@ func (s *Server) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 	paged := q.Has("page") && !isCSV
 	page := 1
 	limit := 200
-	if isCSV {
-		limit = 5000
-	} else if paged {
+	if paged {
 		p, err := strconv.Atoi(q.Get("page"))
 		if err != nil || p < 1 || p > 10000000 {
 			writeErr(w, http.StatusBadRequest, "invalid page")
@@ -1334,12 +1435,18 @@ func (s *Server) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		page = p
 		limit = 50
 	}
-	args = append(args, limit, (page-1)*limit)
-	limitIdx, offsetIdx := len(args)-1, len(args)
+	totalSQL, pagination := "0::bigint", ""
+	if !isCSV {
+		args = append(args, limit, (page-1)*limit)
+		pagination = fmt.Sprintf("LIMIT $%d OFFSET $%d", len(args)-1, len(args))
+		if paged {
+			totalSQL = "count(*) OVER()"
+		}
+	}
 	rows, err := s.pool.Query(r.Context(), fmt.Sprintf(`
-		SELECT id, username, action, target_server_id, target_name, details, result, ip_address, alert_id, created_at, count(*) OVER()
-		FROM audit_logs %s ORDER BY created_at DESC, id DESC LIMIT $%d OFFSET $%d
-	`, where, limitIdx, offsetIdx), args...)
+		SELECT id, username, action, target_server_id, target_name, details, result, ip_address, alert_id, created_at, %s
+		FROM audit_logs %s ORDER BY created_at DESC, id DESC %s
+	`, totalSQL, where, pagination), args...)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1347,12 +1454,24 @@ func (s *Server) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	if isCSV {
-		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="infrapulse-audit.csv"`)
-		w.Header().Set("Cache-Control", "private, no-store")
-		_, _ = w.Write([]byte("\xef\xbb\xbf"))
-		cw := csv.NewWriter(w)
-		_ = cw.Write([]string{"ID", "Время", "Пользователь", "Операция", "ID узла", "Узел / Объект", "ID инцидента", "Детали", "Результат", "IP-адрес"})
+		// Prepare the entire export before sending a success status. A failed
+		// database read must not produce a valid-looking partial download.
+		file, err := os.CreateTemp("", "infrapulse-audit-*.csv")
+		if err != nil {
+			writeErr(w, 500, "Ошибка подготовки CSV")
+			return
+		}
+		defer os.Remove(file.Name())
+		defer file.Close()
+		if _, err := file.Write([]byte("\xef\xbb\xbf")); err != nil {
+			writeErr(w, 500, "Ошибка записи CSV")
+			return
+		}
+		cw := csv.NewWriter(file)
+		if err := cw.Write([]string{"ID", "Время", "Пользователь", "Операция", "ID узла", "Узел / Объект", "ID инцидента", "Детали", "Результат", "IP-адрес"}); err != nil {
+			writeErr(w, 500, "Ошибка записи CSV")
+			return
+		}
 		for rows.Next() {
 			var id, total int64
 			var sid *int
@@ -1360,7 +1479,8 @@ func (s *Server) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 			var uname, action, tname, details, result, ip string
 			var created time.Time
 			if err := rows.Scan(&id, &uname, &action, &sid, &tname, &details, &result, &ip, &aid, &created, &total); err != nil {
-				continue
+				writeErr(w, 500, "Ошибка чтения журнала аудита")
+				return
 			}
 			sidStr, aidStr := "", ""
 			if sid != nil {
@@ -1369,7 +1489,7 @@ func (s *Server) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 			if aid != nil {
 				aidStr = strconv.FormatInt(*aid, 10)
 			}
-			_ = cw.Write([]string{
+			if err := cw.Write([]string{
 				strconv.FormatInt(id, 10),
 				created.UTC().Format(time.RFC3339),
 				csvCell(uname),
@@ -1380,9 +1500,20 @@ func (s *Server) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 				csvCell(details),
 				csvCell(result),
 				csvCell(ip),
-			})
+			}); err != nil {
+				writeErr(w, 500, "Ошибка записи CSV")
+				return
+			}
 		}
 		cw.Flush()
+		if rows.Err() != nil || cw.Error() != nil {
+			writeErr(w, 500, "Ошибка экспорта журнала аудита")
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="infrapulse-audit.csv"`)
+		w.Header().Set("Cache-Control", "private, no-store")
+		http.ServeContent(w, r, "infrapulse-audit.csv", time.Time{}, file)
 		return
 	}
 
@@ -1395,7 +1526,8 @@ func (s *Server) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		var uname, action, tname, details, result, ip string
 		var created time.Time
 		if err := rows.Scan(&id, &uname, &action, &sid, &tname, &details, &result, &ip, &aid, &created, &total); err != nil {
-			continue
+			writeErr(w, 500, "Ошибка чтения журнала аудита")
+			return
 		}
 		out = append(out, map[string]any{
 			"id":               id,

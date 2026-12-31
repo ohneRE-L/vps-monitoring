@@ -134,11 +134,17 @@ func (s *Server) HandleAvailability(w http.ResponseWriter, r *http.Request) {
 			SELECT tstzrange(greatest(created_at, $2), least(coalesce(resolved_at, $3), $3)) AS span
 			FROM alerts WHERE server_id=$1 AND rule_name='agent_offline'
 			  AND created_at < $3 AND coalesce(resolved_at, $3) > greatest(created_at, $2)
+		), samples AS (
+			-- A sample covers the next 30 seconds. All samples in a
+			-- 30-second bucket overlap, so their union is exactly one range.
+			SELECT min(recorded_at) AS first_seen, max(recorded_at) AS last_seen
+			FROM metrics WHERE server_id=$1 AND recorded_at > $2 - interval '30 seconds' AND recorded_at < $3
+			GROUP BY date_bin(interval '30 seconds', recorded_at, $2)
 		), observed AS (
 			SELECT span FROM offline
 			UNION ALL
-			SELECT tstzrange(greatest(recorded_at, $2), least(recorded_at + interval '30 seconds', $3))
-			FROM metrics WHERE server_id=$1 AND recorded_at > $2 - interval '30 seconds' AND recorded_at < $3
+			SELECT tstzrange(greatest(first_seen, $2), least(last_seen + interval '30 seconds', $3))
+			FROM samples
 		), outages AS (
 			SELECT extract(epoch FROM upper(span)-lower(span)) AS seconds
 			FROM unnest((SELECT range_agg(span) FROM offline)) AS span

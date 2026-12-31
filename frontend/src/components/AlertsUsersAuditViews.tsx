@@ -496,8 +496,12 @@ export const AuditLogsView: React.FC<{ user: AuthUser }> = ({ user }) => {
     const p = new URLSearchParams();
     if (query.trim()) p.set('q', query.trim());
     if (resultFilter) p.set('result', resultFilter);
-    if (fromDate) p.set('from', fromDate);
-    if (toDate) p.set('to', toDate);
+    if (fromDate) p.set('from', new Date(fromDate + 'T00:00:00').toISOString());
+    if (toDate) {
+      const end = new Date(toDate + 'T00:00:00');
+      end.setDate(end.getDate() + 1);
+      p.set('to', end.toISOString());
+    }
     if (includePage) p.set('page', String(page));
     return p;
   };
@@ -581,6 +585,7 @@ export const AuditLogsView: React.FC<{ user: AuthUser }> = ({ user }) => {
             <option value="denied">Отказано</option>
             <option value="error">Ошибка</option>
             <option value="started">Начато</option>
+            <option value="unknown">Результат неизвестен</option>
           </select>
         </label>
         <label className="text-[13px] text-[var(--text-secondary)]">
@@ -644,7 +649,7 @@ export const AuditLogsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                     className="font-medium"
                     style={{ color: l.result === 'success' ? 'var(--status-ok)' : l.result === 'started' ? 'var(--status-info)' : 'var(--status-err)' }}
                   >
-                    {{success: 'Успешно', denied: 'Отказано', error: 'Ошибка', started: 'Начато'}[l.result]}
+                    {{success: 'Успешно', denied: 'Отказано', error: 'Ошибка', started: 'Начато', unknown: 'Результат неизвестен'}[l.result]}
                   </span>
                 </td>
                 <td className="px-4 py-2.5 font-mono text-[var(--text-muted)]">{l.ip_address}</td>

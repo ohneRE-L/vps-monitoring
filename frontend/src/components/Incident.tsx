@@ -102,7 +102,8 @@ export function Incident({ id, user, close, refresh }: {
           </div>
           <h3 className="font-semibold">Метрики за 5 минут до и после начала</h3>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {metrics.map(metric => <SparkChart key={metric} metric={metric} history={data.history} />)}
+            {metrics.map(metric => <SparkChart key={metric} metric={metric} history={data.history}
+              subtitle={metric === 'disk' ? (data.rule_name?.startsWith('low_disk_') ? 'Раздел из инцидента' : 'Основной диск') : undefined} />)}
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
@@ -141,7 +142,7 @@ export function Incident({ id, user, close, refresh }: {
           {data.actions.length > 0 && <section>
             <h3 className="font-semibold">Действия по инциденту</h3>
             {data.actions.map((a,i) => <p key={i} className="py-2 text-sm">
-              {date(a.created_at)} · {a.username} · {a.details} · {a.result === 'success' ? 'Выполнено' : 'Ошибка'}
+              {date(a.created_at)} · {a.username} · {a.details} · {a.result === 'success' ? 'Выполнено' : a.result === 'started' ? 'Начато' : a.result === 'unknown' ? 'Результат неизвестен' : 'Ошибка'}
             </p>)}
           </section>}
         </>}

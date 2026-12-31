@@ -11,6 +11,18 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: integration
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - name: Checkout repository (SHA-256 compatible)
         run: |
@@ -24,6 +36,17 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Check agents and PostgreSQL integration
+        env:
+          TEST_DATABASE_URL: postgres://postgres:integration@127.0.0.1:5432/postgres?sslmode=disable
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+          for script in deploy/install.sh deploy/install-agent.sh; do
+            bash -n "$script"
+            sed -n '/^\[Unit\]$/,/^EOF$/{ /^EOF$/q; p; }' "$script" | diff -u deploy/server-agent.service -
+          done
+
       - name: Build frontend
         working-directory: frontend
         run: npm ci && npm run build
@@ -31,10 +54,11 @@ jobs:
       - name: Build binaries
         run: |
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/server-agent-linux ./agent
+          agent_version="${GITHUB_REF_NAME}+${GITHUB_SHA:0:8}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w -X main.agentVersion=$agent_version" -o dist/server-agent-linux ./agent
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/server-linux ./backend
           GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o dist/server.exe ./backend
-          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o dist/agent.exe ./agent
+          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -X main.agentVersion=$agent_version" -o dist/agent.exe ./agent
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

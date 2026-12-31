@@ -36,6 +36,28 @@ func isProtectedPath(p string) bool {
 	return false
 }
 
+// Drain the entire pipe even after reaching the cap, so a verbose command
+// can finish normally and its real exit status is preserved.
+type commandOutput struct {
+	buf       bytes.Buffer
+	truncated bool
+}
+
+func (out *commandOutput) Write(p []byte) (int, error) {
+	const limit = 256 * 1024
+	n := min(len(p), limit-out.buf.Len())
+	out.buf.Write(p[:n])
+	out.truncated = out.truncated || n < len(p)
+	return len(p), nil
+}
+
+func (out *commandOutput) String() string {
+	if out.truncated {
+		return out.buf.String() + "\n[Вывод ограничен 256 КиБ]"
+	}
+	return out.buf.String()
+}
+
 // ExecCommand runs a shell command with timeout and captures stdout/stderr.
 func ExecCommand(req shared.ExecCommandRequest) shared.ExecCommandResult {
 	timeout := time.Duration(req.TimeoutSec) * time.Second
@@ -66,7 +88,7 @@ func ExecCommand(req shared.ExecCommandRequest) shared.ExecCommandResult {
 	}
 	cmd.WaitDelay = 2 * time.Second
 
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr commandOutput
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
@@ -198,6 +220,9 @@ func HandleFileOp(req shared.FileOpRequest) shared.FileOpResult {
 		data, err := base64.StdEncoding.DecodeString(req.DataB64)
 		if err != nil {
 			return fail(err)
+		}
+		if len(data) > downloadLimit {
+			return shared.FileOpResult{Error: "Файл больше 10 МиБ"}
 		}
 		err = storeFile(root, req.Path, bytes.NewReader(data), false, nil)
 	case "mkdir":

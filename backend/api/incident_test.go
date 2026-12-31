@@ -129,6 +129,10 @@ func TestIncidentAndSession(t *testing.T) {
 	if incident.Status != "resolved" || incident.ResolvedAt == nil {
 		t.Fatal("missing recovery")
 	}
+	call(s.HandleUpdateUser, "1", `{"is_active":false}`, 409)
+	call(s.HandleUpdateUser, "1", `{"role":"Viewer"}`, 409)
+	call(s.HandleMe, "", "", 200)
+	call(s.HandleCreateUser, "", `{"username":"backup","password":"backup-test-only","role":"Administrator"}`, 201)
 	call(s.HandleUpdateUser, "1", `{"is_active":false}`, 200)
 	call(s.HandleMe, "", "", 401)
 }

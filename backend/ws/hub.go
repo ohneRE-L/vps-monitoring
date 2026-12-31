@@ -29,7 +29,8 @@ type clientConn struct {
 	userID    int
 	sessionID string
 	conn      *websocket.Conn
-	writeMu   sync.Mutex
+	outgoing  chan []byte
+	done      chan struct{}
 }
 
 // ClientHub manages connected SPA WebSocket browsers.
@@ -67,12 +68,15 @@ func (h *ClientHub) HandleWS(jwtSecret string, pool *pgxpool.Pool) http.HandlerF
 		if err != nil {
 			return
 		}
-		cc := &clientConn{conn: conn, userID: claims.UserID, sessionID: claims.ID}
+		cc := &clientConn{conn: conn, userID: claims.UserID, sessionID: claims.ID,
+			outgoing: make(chan []byte, 32), done: make(chan struct{})}
+		go cc.writeLoop()
 		h.mu.Lock()
 		h.clients[conn] = cc
 		h.mu.Unlock()
 
 		defer func() {
+			close(cc.done)
 			h.mu.Lock()
 			delete(h.clients, conn)
 			h.mu.Unlock()
@@ -92,43 +96,52 @@ func (h *ClientHub) HandleWS(jwtSecret string, pool *pgxpool.Pool) http.HandlerF
 	}
 }
 
+func (cc *clientConn) writeLoop() {
+	defer cc.conn.Close()
+	for {
+		select {
+		case <-cc.done:
+			return
+		case data := <-cc.outgoing:
+			_ = cc.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err := cc.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+				return
+			}
+		}
+	}
+}
+
 func (h *ClientHub) Broadcast(env shared.Envelope) {
 	data, err := json.Marshal(env)
 	if err != nil {
 		return
 	}
 	h.mu.RLock()
-	conns := make([]*clientConn, 0, len(h.clients))
+	defer h.mu.RUnlock()
 	for _, cc := range h.clients {
-		conns = append(conns, cc)
-	}
-	h.mu.RUnlock()
-
-	for _, cc := range conns {
-		cc.writeMu.Lock()
-		_ = cc.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		err := cc.conn.WriteMessage(websocket.TextMessage, data)
-		cc.writeMu.Unlock()
-		if err != nil {
-			h.mu.Lock()
-			delete(h.clients, cc.conn)
-			h.mu.Unlock()
+		select {
+		case cc.outgoing <- data:
+		default:
+			// A stalled browser can reconnect and refresh its state. It
+			// must never delay acknowledgements or other subscribers.
 			cc.conn.Close()
 		}
 	}
 }
 
 type agentConn struct {
-	thresholds map[string]*thresholdState
-	warning    atomic.Bool
-	protocol2  bool
-	p2pDir     bool
-	p2pAck     bool
-	serverID   int
-	agentUID   string
-	traffic    bool
-	conn       *websocket.Conn
-	writeMu    sync.Mutex
+	offlinePending bool
+	thresholds     map[string]*thresholdState
+	warning        atomic.Bool
+	protocol2      bool
+	p2pDir         bool
+	p2pAck         bool
+	serverID       int
+	agentUID       string
+	traffic        bool
+	conn           *websocket.Conn
+	done           chan struct{}
+	writeMu        sync.Mutex
 }
 
 func (ac *agentConn) writeJSON(env shared.Envelope) error {
@@ -189,6 +202,7 @@ func (h *AgentHub) IsConnected(serverID int) bool {
 }
 
 var ErrTrafficUnsupported = errors.New("agent does not support destination counters")
+var ErrOutcomeUnknown = errors.New("Результат операции неизвестен. Проверьте состояние перед повтором")
 
 // SendRequest sends a synchronous request to an agent and waits for its correlated ResponseID.
 func (h *AgentHub) SendRequest(ctx context.Context, serverID int, env shared.Envelope, timeout time.Duration) (shared.Envelope, error) {
@@ -219,17 +233,27 @@ func (h *AgentHub) SendRequest(ctx context.Context, serverID int, env shared.Env
 		h.pendingMu.Unlock()
 	}()
 
-	if err := ac.writeJSON(env); err != nil {
+	if err := ctx.Err(); err != nil {
 		return shared.Envelope{}, err
 	}
+	if err := ac.writeJSON(env); err != nil {
+		return shared.Envelope{}, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
+	}
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case resp := <-ch:
+		if resp.Type == shared.MsgRequestBusy {
+			return shared.Envelope{}, errors.New("Очередь агента заполнена. Операция не запускалась")
+		}
 		return resp, nil
-	case <-time.After(timeout):
-		return shared.Envelope{}, fmt.Errorf("agent request timed out after %s", timeout)
+	case <-ac.done:
+		return shared.Envelope{}, ErrOutcomeUnknown
+	case <-timer.C:
+		return shared.Envelope{}, fmt.Errorf("%w: agent request timed out after %s", ErrOutcomeUnknown, timeout)
 	case <-ctx.Done():
-		return shared.Envelope{}, ctx.Err()
+		return shared.Envelope{}, fmt.Errorf("%w: %w", ErrOutcomeUnknown, ctx.Err())
 	}
 }
 
@@ -279,47 +303,20 @@ func (h *AgentHub) HandleWS() http.HandlerFunc {
 			return
 		}
 
-		ac := &agentConn{serverID: serverID, agentUID: uid, conn: conn, p2pAck: p2pAck,
+		ac := &agentConn{serverID: serverID, agentUID: uid, conn: conn, done: make(chan struct{}), p2pAck: p2pAck,
 			traffic: r.Header.Get("X-Agent-Traffic") == "1", protocol2: r.Header.Get("X-Agent-Protocol") == "2",
 			p2pDir: r.Header.Get("X-Agent-P2P-Dir") == "1"}
-		h.mu.Lock()
-		if old, exists := h.agents[serverID]; exists {
-			old.conn.Close()
-		}
-		h.agents[serverID] = ac
-		h.mu.Unlock()
-
-		h.latestMu.Lock()
-		delete(h.latest, serverID)
-		h.latestMu.Unlock()
-		_, _ = h.pool.Exec(context.Background(), `UPDATE agents SET is_connected=true WHERE server_id=$1`, serverID)
-		h.RefreshStatus(context.Background(), serverID)
-		h.reconcileTransfers(r.Context(), ac)
-
-		log.Printf("[ws] agent connected: uid=%s server=%s (id=%d)", uid, serverName, serverID)
-
-		defer func() {
-			wasActive := false
-			h.mu.Lock()
-			if cur, ok := h.agents[serverID]; ok && cur == ac {
-				delete(h.agents, serverID)
-				wasActive = true
-			}
-			h.mu.Unlock()
+		if err := h.connectAgent(r.Context(), ac); err != nil {
+			log.Printf("[ws] connect agent %d: %v", serverID, err)
 			conn.Close()
-
-			if !wasActive {
+			return
+		}
+		defer func() {
+			close(ac.done)
+			conn.Close()
+			if !h.disconnectAgent(context.Background(), ac) {
 				return
 			}
-
-			_, _ = h.pool.Exec(context.Background(), `
-				UPDATE agents SET is_connected = FALSE WHERE server_id = $1
-			`, serverID)
-			h.latestMu.Lock()
-			delete(h.latest, serverID)
-			h.latestMu.Unlock()
-			_, _ = h.pool.Exec(context.Background(), `UPDATE file_transfers SET status='cancel_unknown'
-				WHERE target_server_id=$1 AND status='cancel_requested'`, serverID)
 			if h.onAlert != nil {
 				h.onAlert(context.Background(), serverID, "agent_offline", "critical", 0, 1,
 					fmt.Sprintf("%s: нет связи с агентом", serverName), true)
@@ -327,6 +324,8 @@ func (h *AgentHub) HandleWS() http.HandlerFunc {
 			h.RefreshStatus(context.Background(), serverID)
 			log.Printf("[ws] agent disconnected: uid=%s server=%s", uid, serverName)
 		}()
+		h.reconcileTransfers(r.Context(), ac)
+		log.Printf("[ws] agent connected: uid=%s server=%s (id=%d)", uid, serverName, serverID)
 
 		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 		for {
@@ -368,6 +367,59 @@ func (h *AgentHub) HandleWS() http.HandlerFunc {
 			h.handleAgentMessage(context.Background(), ac, env)
 		}
 	}
+}
+
+func (h *AgentHub) statusLock(id int) *sync.Mutex {
+	return &h.statusLocks[uint(id)%uint(len(h.statusLocks))]
+}
+
+func (h *AgentHub) connectAgent(ctx context.Context, ac *agentConn) error {
+	id := ac.serverID
+	lock := h.statusLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	tag, err := h.pool.Exec(ctx, `UPDATE agents SET is_connected=true WHERE server_id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	h.mu.Lock()
+	old := h.agents[id]
+	h.agents[id] = ac
+	h.mu.Unlock()
+	if old != nil {
+		old.conn.Close()
+	}
+	h.latestMu.Lock()
+	delete(h.latest, id)
+	h.latestMu.Unlock()
+	h.refreshStatus(ctx, id)
+	return nil
+}
+
+func (h *AgentHub) disconnectAgent(ctx context.Context, ac *agentConn) bool {
+	id := ac.serverID
+	lock := h.statusLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	h.mu.Lock()
+	if h.agents[id] != ac {
+		h.mu.Unlock()
+		return false
+	}
+	delete(h.agents, id)
+	h.mu.Unlock()
+	h.latestMu.Lock()
+	delete(h.latest, id)
+	h.latestMu.Unlock()
+	if _, err := h.pool.Exec(ctx, `UPDATE agents SET is_connected=false WHERE server_id=$1`, id); err != nil {
+		log.Printf("[ws] disconnect agent %d: %v", id, err)
+	}
+	_, _ = h.pool.Exec(ctx, `UPDATE file_transfers SET status='cancel_unknown'
+		WHERE target_server_id=$1 AND status='cancel_requested'`, id)
+	return true
 }
 
 func (h *AgentHub) handleAgentMessage(ctx context.Context, ac *agentConn, env shared.Envelope) {
@@ -439,17 +491,12 @@ func (h *AgentHub) reconcileTransfers(ctx context.Context, ac *agentConn) {
 	}
 }
 
-func nodeStatus(connected, failed bool, t shared.TelemetryPayload) string {
+func nodeStatus(connected, warning bool) string {
 	if !connected {
 		return "offline"
 	}
-	if failed || t.CPUPercent > 90 || t.MemPercent > 90 || t.DiskPercent > 90 {
+	if warning {
 		return "warning"
-	}
-	for _, d := range t.Disks {
-		if d.UsedPercent > 90 {
-			return "warning"
-		}
 	}
 	return "online"
 }
@@ -457,9 +504,14 @@ func nodeStatus(connected, failed bool, t shared.TelemetryPayload) string {
 // Serialize check results and telemetry for the same node so neither can
 // overwrite a more recent status based on just one of the two sources.
 func (h *AgentHub) RefreshStatus(ctx context.Context, id int) string {
-	lock := &h.statusLocks[uint(id)%uint(len(h.statusLocks))]
+	lock := h.statusLock(id)
 	lock.Lock()
 	defer lock.Unlock()
+	return h.refreshStatus(ctx, id)
+}
+
+// Called with the node's status lock held.
+func (h *AgentHub) refreshStatus(ctx context.Context, id int) string {
 	h.mu.RLock()
 	ac, connected := h.agents[id]
 	h.mu.RUnlock()
@@ -470,7 +522,7 @@ func (h *AgentHub) RefreshStatus(ctx context.Context, id int) string {
 			failed = true
 		}
 	}
-	status := nodeStatus(connected, failed || (connected && ac.warning.Load()), shared.TelemetryPayload{})
+	status := nodeStatus(connected, failed || (connected && ac.warning.Load()))
 	tag, err := h.pool.Exec(ctx, `UPDATE servers SET status=$2,updated_at=now() WHERE id=$1 AND status<>$2`, id, status)
 	if err != nil {
 		log.Printf("[status] update: %v", err)

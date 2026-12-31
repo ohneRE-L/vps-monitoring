@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,7 +38,9 @@ func (s *Server) HandleIncident(w http.ResponseWriter, r *http.Request) {
 		'created_at',a.created_at,'acknowledged_at',a.acknowledged_at,'acknowledged_by',a.acknowledged_by,
 		'resolved_at',a.resolved_at,'snapshot',a.snapshot,
 		'history',COALESCE((SELECT jsonb_agg(jsonb_build_object('recorded_at',m.recorded_at,'cpu_percent',m.cpu_percent,
-			'mem_percent',m.mem_percent,'disk_percent',m.disk_percent,'net_rx_mbps',m.net_rx_mbps,'net_tx_mbps',m.net_tx_mbps)
+			'mem_percent',m.mem_percent,'disk_percent',CASE WHEN left(a.rule_name,9)='low_disk_'
+				THEN m.partition_usage->a.rule_name ELSE to_jsonb(m.disk_percent) END,
+			'net_rx_mbps',m.net_rx_mbps,'net_tx_mbps',m.net_tx_mbps)
 			ORDER BY m.recorded_at) FROM metrics m WHERE m.server_id=a.server_id AND m.recorded_at BETWEEN
 			a.created_at-interval '5 minutes' AND a.created_at+interval '5 minutes'),'[]'::jsonb),
 		'services',COALESCE((SELECT jsonb_agg(target ORDER BY target) FROM checks WHERE server_id=a.server_id AND check_type='service'),'[]'::jsonb),
@@ -84,6 +87,17 @@ func (s *Server) HandleIncidentService(w http.ResponseWriter, r *http.Request) {
 	if change && !s.confirmations.check(w, r, serverID, fmt.Sprintf("incident:%d:%s:%s", id, req.Action, req.Service), req.Confirmation) {
 		return
 	}
+	// Persist the operation before dispatch. A crash during execution leaves
+	// the original audit row available for reconciliation.
+	details := req.Service + " · " + req.Action
+	var auditID int64
+	err = s.pool.QueryRow(r.Context(), `INSERT INTO audit_logs(user_id,username,action,target_server_id,target_name,details,result,ip_address,alert_id)
+		VALUES($1,$2,'service_action',$3,$4,$5,'started',$6,$7) RETURNING id`,
+		u.UserID, u.Username, serverID, name, details, auth.ClientIP(r), id).Scan(&auditID)
+	if err != nil {
+		writeErr(w, 500, "Не удалось записать действие в журнал")
+		return
+	}
 	resp, err := s.hub.SendRequest(r.Context(), serverID, shared.Envelope{Type: shared.MsgExecCommand, Payload: shared.ExecCommandRequest{
 		Command: "systemctl " + req.Action + " " + req.Service, Role: u.Role, Confirmed: change, TimeoutSec: 30}}, 35*time.Second)
 	var result shared.ExecCommandResult
@@ -92,18 +106,26 @@ func (s *Server) HandleIncidentService(w http.ResponseWriter, r *http.Request) {
 	if !valid || result.ExitCode != 0 || result.Error != "" {
 		status = "error"
 	}
-	details := fmt.Sprintf("%s · %s · exit=%d · %d мс", req.Service, req.Action, result.ExitCode, result.DurationMs)
-	if !valid {
-		details = req.Service + " · " + req.Action + " · ошибка связи"
+	if valid {
+		details += fmt.Sprintf(" · exit=%d · %d мс", result.ExitCode, result.DurationMs)
+	} else if err == nil || errors.Is(err, ws.ErrOutcomeUnknown) {
+		status = "unknown"
+	} else {
+		details += " · " + err.Error()
 	}
-	_, auditErr := s.pool.Exec(r.Context(), `INSERT INTO audit_logs(user_id,username,action,target_server_id,target_name,details,result,ip_address,alert_id)
-		VALUES($1,$2,'service_action',$3,$4,$5,$6,$7,$8)`, u.UserID, u.Username, serverID, name, details, status, auth.ClientIP(r), id)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancel()
+	_, auditErr := s.pool.Exec(ctx, `UPDATE audit_logs SET details=$2,result=$3 WHERE id=$1`, auditID, details, status)
 	if auditErr != nil {
 		writeErr(w, 500, "Не удалось записать действие в журнал")
 		return
 	}
 	if !valid {
-		writeErr(w, 502, "Нет ответа агента")
+		if status == "unknown" {
+			writeErr(w, 502, ws.ErrOutcomeUnknown.Error())
+		} else {
+			writeErr(w, 502, err.Error())
+		}
 		return
 	}
 	writeJSON(w, 200, result)

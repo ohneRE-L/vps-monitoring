@@ -9,7 +9,6 @@ DB_OWNER="${SERVER_ENV_DIR}/database.owner"
 DB_CONTAINER="server-monitor-db"
 DB_VOLUME="server-monitor_pgdata"
 SERVER_UNIT="/etc/systemd/system/server-monitor.service"
-SERVER_BIN_URL="https://github.com/${REPO}/releases/latest/download/server-linux"
 
 AGENT_BIN="/usr/local/bin/server-agent"
 AGENT_ENV_DIR="/etc/server-agent"
@@ -284,7 +283,8 @@ database_identity() {
 }
 
 install_server() {
-  local mode="auto" port="8090" db_mode="" domain="" email="" admin_pass="" with_agent=1 listen_addr="" bin_url="$SERVER_BIN_URL"
+  local mode="auto" port="8090" db_mode="" domain="" email="" admin_pass="" with_agent=1 listen_addr="" bin_url=""
+  local release="" release_url=""
   local upgrading=0
   local agent_ip=""
 
@@ -301,6 +301,7 @@ install_server() {
       --listen-ip) agent_ip="$2"; shift 2 ;;
       --no-agent) with_agent=0; shift ;;
       --bin-url) bin_url="$2"; shift 2 ;;
+      --release) release="$2"; shift 2 ;;
       -h|--help)
         cat <<'HELP'
 Использование:
@@ -314,6 +315,7 @@ install_server() {
     --listen-ip <IP>       Адрес локального агента для входящих P2P-передач
     --no-agent             Не устанавливать локальный агент
     --bin-url <url>        Переопределить URL бинарника server-linux
+    --release <тег>        Установить указанный релиз (по умолчанию последний)
 HELP
         return 0
         ;;
@@ -393,11 +395,23 @@ HELP
   fi
 
   echo "[2/5] Подготовка репозитория и бинарника в ${APP_DIR}..."
+  if [ -z "$release" ]; then
+    release_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+    release="${release_url##*/}"
+  fi
+  if ! [[ "$release" =~ ^v[0-9][a-zA-Z0-9._-]*$ ]]; then
+    echo "Ошибка: не удалось определить тег релиза." >&2
+    exit 1
+  fi
+  echo "Релиз: $release"
+  release_url="https://github.com/${REPO}/releases/download/${release}"
+  bin_url="${bin_url:-${release_url}/server-linux}"
   if [ -d "${APP_DIR}/.git" ]; then
-    git -C "$APP_DIR" pull --ff-only origin main || echo "Предупреждение: git pull не выполнен, оставлена текущая версия."
+    git -C "$APP_DIR" fetch --depth 1 origin "refs/tags/$release"
+    git -C "$APP_DIR" checkout --detach FETCH_HEAD
   else
     install -d -m 0755 "$APP_DIR"
-    git clone --depth 1 "https://github.com/${REPO}.git" "$APP_DIR"
+    git clone --depth 1 --branch "$release" "https://github.com/${REPO}.git" "$APP_DIR"
   fi
   install -d -m 0755 "${APP_DIR}/bin"
   curl -fsSL "$bin_url" -o "${APP_DIR}/bin/server.tmp"
@@ -498,6 +512,13 @@ EOF
     echo "[4/5] Обновление существующей установки (секреты и БД сохранены)..."
     local_agent_token="$(grep -E '^LOCAL_AGENT_TOKEN=' "$SERVER_ENV" | cut -d= -f2- || true)"
     port="$(grep -E '^LISTEN_ADDR=' "$SERVER_ENV" | sed 's/.*://' || echo "$port")"
+    if [ -f "$DB_OWNER" ] && grep -q '^docker ' "$DB_OWNER"; then
+      if [ "$(database_identity docker)" != "$(cat "$DB_OWNER")" ]; then
+        echo "Ошибка: изменились идентификаторы контейнера или тома PostgreSQL." >&2
+        exit 1
+      fi
+      docker update --restart unless-stopped "$DB_CONTAINER" >/dev/null
+    fi
   fi
 
   echo "[5/5] Установка и запуск systemd-службы ${SERVER_UNIT}..."
@@ -521,6 +542,11 @@ EOF
   systemctl daemon-reload
   systemctl enable server-monitor
   systemctl restart server-monitor
+  if ! curl -fsS --retry 20 --retry-delay 1 --retry-connrefused --max-time 3 \
+      "http://127.0.0.1:${port}/api/health" >/dev/null; then
+    echo "Ошибка: API не ответил после запуска. Проверьте journalctl -u server-monitor." >&2
+    exit 1
+  fi
 
   if [ -n "$domain" ]; then
     setup_nginx "$domain" "$port" "$email"
@@ -529,7 +555,7 @@ EOF
   if [ "$with_agent" -eq 1 ] && [ -n "$local_agent_token" ]; then
     echo ""
     echo "Подключение локального агента vps-local-01..."
-    install_agent "ws://127.0.0.1:${port}/ws/agent" "vps-local-01" "$local_agent_token" "$agent_ip"
+    install_agent "ws://127.0.0.1:${port}/ws/agent" "vps-local-01" "$local_agent_token" "$agent_ip" "${release_url}/server-agent-linux"
   fi
 
   echo ""

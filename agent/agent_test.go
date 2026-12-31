@@ -1,7 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"server-monitor/shared"
 )
@@ -35,5 +43,76 @@ func TestProtectedPathGuard(t *testing.T) {
 	}
 	if isProtectedPath("/var/backups/test.tar.gz") {
 		t.Fatal("/var/backups/test.tar.gz should not be blocked")
+	}
+}
+
+func TestAgentLimits(t *testing.T) {
+	for _, interval := range []time.Duration{-time.Second, 0, 45 * time.Second} {
+		client := NewAgentClient("", "", "", "", interval)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := client.Run(ctx); err == nil {
+			t.Fatalf("accepted interval %s", interval)
+		}
+	}
+	var output commandOutput
+	data := bytes.Repeat([]byte("X"), 512*1024)
+	if n, err := output.Write(data); err != nil || n != len(data) || output.buf.Len() != 256*1024 ||
+		!strings.Contains(output.String(), "256 КиБ") {
+		t.Fatal("command output did not drain with a bounded buffer")
+	}
+}
+
+func TestFileReplyReservation(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("AGENT_FILES_DIR", base)
+	client := NewAgentClient("", "", "", "", time.Second)
+	for len(client.sendCh) < cap(client.sendCh) {
+		client.sendCh <- shared.Envelope{Type: shared.MsgTrafficResult}
+	}
+	req := shared.Envelope{Type: shared.MsgFileOp, RequestID: "mkdir", Payload: shared.FileOpRequest{Op: "mkdir", Path: "new"}}
+	if client.handleServerMessage(req) {
+		t.Fatal("accepted operation without space for its response")
+	}
+	if _, err := os.Stat(filepath.Join(base, "new")); !os.IsNotExist(err) {
+		t.Fatal("rejected operation modified the filesystem")
+	}
+	<-client.sendCh
+	if !client.handleServerMessage(req) {
+		t.Fatal("request rejected with one available slot")
+	}
+	client.reportP2P(shared.P2PStatusUpdate{TransferID: 1, Status: "completed"})
+	for i := 0; i < cap(client.sendCh); i++ {
+		select {
+		case env := <-client.sendCh:
+			if env.RequestID == req.RequestID && env.Payload.(shared.FileOpResult).OK {
+				return
+			}
+		case <-time.After(time.Second):
+			t.Fatal("file response timed out")
+		}
+	}
+	t.Fatal("file response missing")
+}
+
+func TestP2PIdleDeadline(t *testing.T) {
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	conn := idleConn{Conn: left, timeout: 500 * time.Millisecond}
+	go func() {
+		for i := 0; i < 3; i++ {
+			time.Sleep(200 * time.Millisecond)
+			_, _ = right.Write([]byte{1})
+		}
+	}()
+	buf := make([]byte, 1)
+	for i := 0; i < 3; i++ {
+		if _, err := conn.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected idle timeout, got %v", err)
 	}
 }

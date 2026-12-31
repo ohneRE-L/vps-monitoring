@@ -176,7 +176,7 @@ export interface AuditLogItem {
   target_server_id?: number | null;
   target_name: string;
   details: string;
-  result: 'success' | 'denied' | 'error' | 'started';
+  result: 'success' | 'denied' | 'error' | 'started' | 'unknown';
   ip_address: string;
   alert_id?: number | null;
   created_at: string;

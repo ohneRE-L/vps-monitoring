@@ -13,6 +13,17 @@ import (
 
 func (h *AgentHub) recordP2PStatus(ctx context.Context, ac *agentConn, st shared.P2PStatusUpdate) {
 	if st.Status == "transferring" {
+		if st.Preparing {
+			// A checksum heartbeat must not reset counters or revive a
+			// transfer that has already started sending its payload.
+			_, err := h.pool.Exec(ctx, `UPDATE file_transfers SET last_progress_at=now(),status='transferring'
+				WHERE id=$1 AND source_server_id=$2 AND status IN ('transferring','result_unknown')
+				AND bytes_transferred=0 AND file_size=0 AND sha256=''`, st.TransferID, ac.serverID)
+			if err != nil {
+				log.Printf("[p2p] preparation %d: %v", st.TransferID, err)
+			}
+			return
+		}
 		// The initial header carries the file size and digest before any bytes
 		// have been sent. Only advancing the counter proves fresh progress.
 		_, err := h.pool.Exec(ctx, `

@@ -56,6 +56,27 @@ func CancelP2P(id int64) {
 	}
 }
 
+// Bound inactivity rather than total transfer time. Keep the deadline on
+// the socket itself so TLS handshakes and stalled writes are covered too.
+type idleConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c idleConn) Read(p []byte) (int, error) {
+	if err := c.SetReadDeadline(time.Now().Add(c.timeout)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(p)
+}
+
+func (c idleConn) Write(p []byte) (int, error) {
+	if err := c.SetWriteDeadline(time.Now().Add(c.timeout)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Write(p)
+}
+
 type progressReader struct {
 	r      io.Reader
 	sent   int64
@@ -76,11 +97,12 @@ func (p *progressReader) Read(buf []byte) (int, error) {
 }
 
 type progressWriter struct {
-	ctx    context.Context
-	w      io.Writer
-	sent   int64
-	last   time.Time
-	report func(int64)
+	ctx     context.Context
+	w       io.Writer
+	sent    int64
+	last    time.Time
+	report  func(int64)
+	prepare io.Writer
 }
 
 func (p *progressWriter) Write(buf []byte) (int, error) {
@@ -90,8 +112,17 @@ func (p *progressWriter) Write(buf []byte) (int, error) {
 	n, err := p.w.Write(buf)
 	if n > 0 {
 		p.sent += int64(n)
-		if now := time.Now(); now.Sub(p.last) >= 500*time.Millisecond {
+		interval := 500 * time.Millisecond
+		if p.prepare != nil {
+			interval = 15 * time.Second
+		}
+		if now := time.Now(); now.Sub(p.last) >= interval {
 			p.last = now
+			if p.prepare != nil {
+				if _, err := p.prepare.Write([]byte("\n")); err != nil {
+					return n, err
+				}
+			}
 			p.report(p.sent)
 		}
 	}
@@ -240,34 +271,7 @@ func storeAbsFile(targetPath string, src io.Reader, replace bool, verify func(in
 	return os.Link(tmpPath, targetPath)
 }
 
-func swapDirAtomically(tmpDir, targetPath string, replace bool) error {
-	fileChanges.Lock()
-	defer fileChanges.Unlock()
-	_, err := os.Lstat(targetPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return os.Rename(tmpDir, targetPath)
-	}
-	if err != nil {
-		return err
-	}
-	if !replace {
-		return errors.New("Путь назначения уже существует")
-	}
-	var suffix [8]byte
-	_, _ = rand.Read(suffix[:])
-	backup := filepath.Join(filepath.Dir(targetPath), ".infrapulse-old-"+hex.EncodeToString(suffix[:]))
-	if err := os.Rename(targetPath, backup); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpDir, targetPath); err != nil {
-		_ = os.Rename(backup, targetPath)
-		return err
-	}
-	_ = os.RemoveAll(backup)
-	return nil
-}
-
-func storeDirTar(ctx context.Context, targetPath string, src io.Reader, replace bool, verify func(int64) error) error {
+func storeDirTar(ctx context.Context, targetPath string, src io.Reader, replace bool, verify func(int64) error, stateDir string) error {
 	parent := filepath.Dir(targetPath)
 	tmpDir, err := os.MkdirTemp(parent, ".infrapulse-dir-*")
 	if err != nil {
@@ -348,7 +352,7 @@ func storeDirTar(ctx context.Context, targetPath string, src io.Reader, replace 
 		}
 	}
 	_ = root.Close()
-	return swapDirAtomically(tmpDir, targetPath, replace)
+	return swapDirAtomically(tmpDir, targetPath, replace, stateDir)
 }
 
 type countingReader struct {
@@ -402,6 +406,20 @@ func absFromRelative(rel string) (string, error) {
 // StartP2PReceiver opens a one-shot TLS 1.3 listener, verifies token and SHA-256,
 // and atomically publishes either a single regular file or a directory archive.
 func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn func(shared.P2PStatusUpdate)) shared.P2PListenReady {
+	return startP2PReceiver(req, advertisedIP, reportFn, "")
+}
+
+func startP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn func(shared.P2PStatusUpdate), stateDir string) shared.P2PListenReady {
+	if req.Replace && stateDir == "" {
+		base, err := agentStateDir()
+		if err != nil {
+			return shared.P2PListenReady{TransferID: req.TransferID, Error: err.Error()}
+		}
+		stateDir = filepath.Join(base, "p2p-swaps")
+		if err := recoverDirSwaps(stateDir); err != nil {
+			return shared.P2PListenReady{TransferID: req.TransferID, Error: err.Error()}
+		}
+	}
 	resolved, isAbs, err := resolveP2PPath(req.TargetPath, req.AllowAnyPath)
 	if err != nil {
 		return shared.P2PListenReady{TransferID: req.TransferID, Error: err.Error()}
@@ -463,11 +481,10 @@ func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 			reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", Error: "Источник не подключился"})
 			return
 		}
-		conn := tls.Server(raw, tlsCfg)
+		conn := tls.Server(idleConn{Conn: raw, timeout: 2 * time.Minute}, tlsCfg)
 		defer conn.Close()
 		stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
 		defer stopConn()
-		_ = conn.SetDeadline(time.Now().Add(15 * time.Minute))
 
 		reader := bufio.NewReader(conn)
 		authLine, err := reader.ReadSlice('\n')
@@ -476,6 +493,11 @@ func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 			return
 		}
 		expectedHashLine, err := reader.ReadSlice('\n')
+		// Authenticated preparation heartbeats precede the hash. A legacy
+		// sender still writes the hash immediately after the token.
+		for err == nil && len(expectedHashLine) == 1 {
+			expectedHashLine, err = reader.ReadSlice('\n')
+		}
 		if err != nil {
 			reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", Error: "failed to read expected SHA-256 header"})
 			return
@@ -537,7 +559,7 @@ func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 				reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: "Путь назначения уже занят файлом"})
 				return
 			}
-			err = storeDirTar(ctx, targetAbs, limited, req.Replace, verify)
+			err = storeDirTar(ctx, targetAbs, limited, req.Replace, verify, stateDir)
 		} else {
 			if info, statErr := os.Lstat(targetAbs); statErr == nil && info.IsDir() {
 				reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: "Путь назначения уже занят каталогом"})
@@ -571,7 +593,7 @@ func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 		_, _ = conn.Write([]byte("OK\n"))
 	}()
 
-	return shared.P2PListenReady{TransferID: req.TransferID, ListenAddr: listenAddr, CertSHA256: fp}
+	return shared.P2PListenReady{TransferID: req.TransferID, ListenAddr: listenAddr, CertSHA256: fp, SupportsPreparation: true}
 }
 
 // ExecuteP2PSend connects directly to the target agent over TLS 1.3, verifies certificate pin,
@@ -611,30 +633,9 @@ func executeP2PSend(ctx context.Context, req shared.P2PSendRequest, reportFn fun
 	}
 
 	kind := "file"
-	hasher := sha256.New()
-	var size int64
 	if info.IsDir() {
 		kind = "dir"
-		cw := &progressWriter{ctx: ctx, w: hasher, last: time.Now(), report: func(int64) {}}
-		if err := writeDirTar(ctx, srcAbs, cw); err != nil {
-			reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: err.Error()})
-			return
-		}
-		size = cw.sent
-	} else {
-		f, openErr := os.Open(srcAbs)
-		if openErr != nil {
-			reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: openErr.Error()})
-			return
-		}
-		size, err = io.Copy(hasher, &countingReader{ctx: ctx, r: f, total: new(int64)})
-		_ = f.Close()
-		if err != nil {
-			reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: err.Error()})
-			return
-		}
 	}
-	srcHash := hex.EncodeToString(hasher.Sum(nil))
 
 	tlsCfg := &tls.Config{
 		InsecureSkipVerify: true, // Verified via pinned CertSHA256 below
@@ -652,7 +653,7 @@ func executeP2PSend(ctx context.Context, req shared.P2PSendRequest, reportFn fun
 	}
 
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
-	conn, err := (&tls.Dialer{NetDialer: dialer, Config: tlsCfg}).DialContext(ctx, "tcp", req.TargetAddr)
+	tlsConn, err := (&tls.Dialer{NetDialer: dialer, Config: tlsCfg}).DialContext(ctx, "tcp", req.TargetAddr)
 	if err != nil {
 		msg := err.Error()
 		if ctx.Err() != nil {
@@ -661,10 +662,40 @@ func executeP2PSend(ctx context.Context, req shared.P2PSendRequest, reportFn fun
 		reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: msg})
 		return
 	}
+	conn := idleConn{Conn: tlsConn, timeout: 2 * time.Minute}
 	defer conn.Close()
 	stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopConn()
 
+	// Dial before reading the source, so a slow checksum cannot exhaust
+	// the listener's accept deadline. Send pulses only to capable peers.
+	if _, err := fmt.Fprintf(conn, "%s\n", req.Token); err != nil {
+		reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: err.Error()})
+		return
+	}
+	hasher := sha256.New()
+	cw := &progressWriter{ctx: ctx, w: hasher, last: time.Now(), report: func(int64) {
+		reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "transferring", EntryType: kind, Preparing: true})
+	}}
+	if req.SupportsPreparation {
+		cw.prepare = conn
+	}
+	if info.IsDir() {
+		err = writeDirTar(ctx, srcAbs, cw)
+	} else {
+		var f *os.File
+		f, err = os.Open(srcAbs)
+		if err == nil {
+			_, err = io.Copy(cw, f)
+			_ = f.Close()
+		}
+	}
+	if err != nil {
+		reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: err.Error()})
+		return
+	}
+	size := cw.sent
+	srcHash := hex.EncodeToString(hasher.Sum(nil))
 	reportFn(shared.P2PStatusUpdate{
 		TransferID: req.TransferID,
 		Status:     "transferring",
@@ -672,7 +703,7 @@ func executeP2PSend(ctx context.Context, req shared.P2PSendRequest, reportFn fun
 		FileSize:   size,
 		SHA256:     srcHash,
 	})
-	if _, err := fmt.Fprintf(conn, "%s\n%s\n%d\n%s\n", req.Token, srcHash, size, kind); err != nil {
+	if _, err := fmt.Fprintf(conn, "%s\n%d\n%s\n", srcHash, size, kind); err != nil {
 		reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: err.Error()})
 		return
 	}
@@ -713,7 +744,7 @@ func executeP2PSend(ctx context.Context, req shared.P2PSendRequest, reportFn fun
 	if sent > 0 {
 		reportProgress(sent)
 	}
-	if tc, ok := conn.(*tls.Conn); ok {
+	if tc, ok := tlsConn.(*tls.Conn); ok {
 		_ = tc.CloseWrite()
 	}
 }

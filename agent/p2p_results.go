@@ -17,7 +17,7 @@ import (
 
 // Keep the outbox outside the file manager's root. Transfer IDs are unique
 // only within one server, and multiple agents can share a machine.
-func (a *AgentClient) restoreResults() error {
+func agentStateDir() (string, error) {
 	base := os.Getenv("AGENT_STATE_DIR")
 	if base == "" {
 		base = os.Getenv("STATE_DIRECTORY")
@@ -25,12 +25,20 @@ func (a *AgentClient) restoreResults() error {
 	if base == "" {
 		config, err := os.UserConfigDir()
 		if err != nil {
-			return err
+			return "", err
 		}
 		base = filepath.Join(config, "InfraPulse")
 	}
 	if !filepath.IsAbs(base) {
-		return fmt.Errorf("agent state directory must be absolute")
+		return "", fmt.Errorf("agent state directory must be absolute")
+	}
+	return base, nil
+}
+
+func (a *AgentClient) restoreResults() error {
+	base, err := agentStateDir()
+	if err != nil {
+		return err
 	}
 	identity := sha256.Sum256([]byte(a.serverURL + "\x00" + a.agentUID + "\x00" + a.agentToken))
 	a.resultDir = filepath.Join(base, "p2p-results", fmt.Sprintf("%x", identity))
@@ -119,14 +127,18 @@ func (a *AgentClient) persistResult(st shared.P2PStatusUpdate) error {
 	if err := os.Rename(f.Name(), filepath.Join(a.resultDir, resultName(st.TransferID))); err != nil {
 		return err
 	}
-	// Linux requires syncing the directory to make the rename durable.
-	if runtime.GOOS == "linux" {
-		dir, err := os.Open(a.resultDir)
-		if err != nil {
-			return err
-		}
-		defer dir.Close()
-		return dir.Sync()
+	return syncDir(a.resultDir)
+}
+
+// Linux requires syncing the directory to make the rename durable.
+func syncDir(path string) error {
+	if runtime.GOOS != "linux" {
+		return nil
 	}
-	return nil
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }

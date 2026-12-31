@@ -36,6 +36,7 @@ func Rules(ctx context.Context, pool *pgxpool.Pool, id int) (map[string]Rule, er
 }
 
 type thresholdState struct {
+	missing bool
 	rule    Rule
 	started time.Time
 	last    time.Time
