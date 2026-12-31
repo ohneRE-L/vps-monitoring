@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"server-monitor/shared"
 )
@@ -62,6 +63,37 @@ func (a *AgentClient) restoreResults() error {
 
 func resultName(id int64) string {
 	return strconv.FormatInt(id, 10) + ".json"
+}
+
+// Called with p2pMu held. A socket retry and a disk retry are independent.
+func (a *AgentClient) savePending(st shared.P2PStatusUpdate) {
+	id := st.TransferID
+	if err := a.persistResult(st); err != nil {
+		if _, failed := a.unsaved[id]; !failed {
+			log.Printf("[p2p] persist result %d: %v", id, err)
+		}
+		a.unsaved[id] = struct{}{}
+		if a.writeRetry == nil {
+			a.writeRetry = time.AfterFunc(time.Second, a.retryPendingWrites)
+		}
+		return
+	}
+	delete(a.unsaved, id)
+}
+
+func (a *AgentClient) retryPendingWrites() {
+	a.p2pMu.Lock()
+	defer a.p2pMu.Unlock()
+	// Recheck the live queue under the same lock as acknowledgements. A
+	// result acknowledged during the delay must never be recreated.
+	for id := range a.unsaved {
+		a.savePending(a.pending[id])
+	}
+	if len(a.unsaved) == 0 {
+		a.writeRetry = nil
+	} else {
+		a.writeRetry.Reset(10 * time.Second)
+	}
 }
 
 func (a *AgentClient) persistResult(st shared.P2PStatusUpdate) error {

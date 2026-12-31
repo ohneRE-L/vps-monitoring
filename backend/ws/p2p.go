@@ -43,6 +43,15 @@ func (h *AgentHub) recordP2PStatus(ctx context.Context, ac *agentConn, st shared
 			FROM file_transfers WHERE id=$1 AND $2 IN (source_server_id,target_server_id) FOR UPDATE
 		`, st.TransferID, ac.serverID).Scan(&source, &target, &ack.Status, &reporter, &size, &bytes, &hash, &kind)
 		if errors.Is(err, pgx.ErrNoRows) {
+			// A row can also be invisible because this agent is not a party
+			// to the transfer. Only a confirmed absence retires the report.
+			var exists bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM file_transfers WHERE id=$1)`, st.TransferID).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				ack.Outcome = "missing"
+			}
 			return nil
 		}
 		if err != nil {

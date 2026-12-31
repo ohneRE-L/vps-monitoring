@@ -226,3 +226,69 @@ func TestP2PConflictAcknowledgement(t *testing.T) {
 		t.Fatal("processed conflict was not retired")
 	}
 }
+
+func TestP2PWriteRetryWithoutConnection(t *testing.T) {
+	t.Setenv("AGENT_STATE_DIR", t.TempDir())
+	client := NewAgentClient("", "receiver", "test", "127.0.0.1", time.Second)
+	if err := client.restoreResults(); err != nil {
+		t.Fatal(err)
+	}
+	// Temporarily hide the storage directory without changing the configured path.
+	hidden := client.resultDir + ".offline"
+	if err := os.Rename(client.resultDir, hidden); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{81, 82} {
+		client.reportP2P(shared.P2PStatusUpdate{TransferID: id, Status: "completed", FileSize: 8})
+	}
+	client.handleServerMessage(shared.Envelope{Type: shared.MsgP2PStatusAck, Payload: shared.P2PStatusAck{
+		TransferID: 82, Status: "completed", Outcome: "saved",
+	}})
+	if err := os.Rename(hidden, client.resultDir); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		client.p2pMu.Lock()
+		done := client.writeRetry == nil
+		client.p2pMu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("disk retry did not finish")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	restarted := NewAgentClient("", "receiver", "test", "127.0.0.1", time.Second)
+	if err := restarted.restoreResults(); err != nil {
+		t.Fatal(err)
+	}
+	if len(restarted.pending) != 1 || restarted.pending[81].Status != "completed" {
+		t.Fatalf("unexpected results after restart: %+v", restarted.pending)
+	}
+}
+
+func TestP2PMissingTransferReply(t *testing.T) {
+	t.Setenv("AGENT_STATE_DIR", t.TempDir())
+	client := NewAgentClient("", "receiver", "test", "127.0.0.1", time.Second)
+	if err := client.restoreResults(); err != nil {
+		t.Fatal(err)
+	}
+	client.reportP2P(shared.P2PStatusUpdate{TransferID: 71, Status: "completed"})
+	<-client.sendCh
+	ack := shared.P2PStatusAck{TransferID: 71, Outcome: "missing", Reported: "failed"}
+	client.handleServerMessage(shared.Envelope{Type: shared.MsgP2PStatusAck, Payload: ack})
+	if len(client.pending) != 1 {
+		t.Fatal("reply for a different report removed the result")
+	}
+	ack.Reported = "completed"
+	client.handleServerMessage(shared.Envelope{Type: shared.MsgP2PStatusAck, Payload: ack})
+	client.handleServerMessage(shared.Envelope{Type: shared.MsgP2PStatusQuery, Payload: shared.P2PTransferRef{TransferID: 71}})
+	if len(client.pending) != 0 || len(client.sendCh) != 0 {
+		t.Fatal("deleted transfer was queued again")
+	}
+	if _, err := os.Stat(filepath.Join(client.resultDir, resultName(71))); !os.IsNotExist(err) {
+		t.Fatalf("deleted transfer still on disk: %v", err)
+	}
+}

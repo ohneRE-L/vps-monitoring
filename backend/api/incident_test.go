@@ -458,9 +458,11 @@ func TestTransferApprovalWorkflow(t *testing.T) {
 	}
 	src, dst := connect("vps-local-01", false), connect("test-destination", false)
 	defer func() {
-		src.Close()
+		if src != nil {
+			src.Close()
+			<-closed
+		}
 		dst.Close()
-		<-closed
 		<-closed
 	}()
 	for i := 0; i < 100 && (!hub.IsConnected(1) || !hub.IsConnected(2)); i++ {
@@ -754,5 +756,21 @@ func TestTransferApprovalWorkflow(t *testing.T) {
 			bytes > 600 && (st != "transferring" || !fresh || stored != bytes) {
 			t.Fatalf("progress %d: status=%s bytes=%d fresh=%t", bytes, st, stored, fresh)
 		}
+	}
+
+	// Cascading deletion of a peer removes the transfer. Replays must be
+	// retired without inventing a saved status or a successful audit entry.
+	// Only the first of the three conflicting reports above triggers a query.
+	read(dst, shared.MsgP2PStatusQuery)
+	src.Close()
+	<-closed
+	src = nil
+	if _, err := pool.Exec(ctx, `DELETE FROM servers WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	report(dst, shared.P2PStatusUpdate{TransferID: stalled, Status: "completed", FileSize: 1000, BytesTransferred: 1000}, "", "missing")
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_logs WHERE action='p2p_transfer' AND details='№'||$1::bigint`, stalled).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("unexpected audit for deleted transfer: %d (%v)", count, err)
 	}
 }

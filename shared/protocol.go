@@ -217,9 +217,9 @@ type P2PCancelRequest = P2PTransferRef
 
 type P2PStatusAck struct {
 	TransferID int64  `json:"transfer_id"`
-	Status     string `json:"status"` // Stored status, including after conflict resolution.
+	Status     string `json:"status"` // Stored status, empty for an absent transfer.
 	Reported   string `json:"reported,omitempty"`
-	Outcome    string `json:"outcome,omitempty"` // saved, duplicate, conflict, ignored
+	Outcome    string `json:"outcome,omitempty"` // saved, duplicate, conflict, ignored, missing
 }
 
 // P2PStatusUpdate reports progress/completion of an Agent-to-Agent transfer.

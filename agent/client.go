@@ -30,11 +30,13 @@ type AgentClient struct {
 	dropped    uint64
 	// Progress can be coalesced. Terminal outcomes survive queue pressure
 	// and reconnects until the server confirms the database write.
-	p2pMu     sync.Mutex
-	progress  map[int64]shared.P2PStatusUpdate
-	pending   map[int64]shared.P2PStatusUpdate
-	retryP2P  chan struct{}
-	resultDir string
+	p2pMu      sync.Mutex
+	progress   map[int64]shared.P2PStatusUpdate
+	pending    map[int64]shared.P2PStatusUpdate
+	unsaved    map[int64]struct{}
+	writeRetry *time.Timer
+	retryP2P   chan struct{}
+	resultDir  string
 	// Keep recent receiver outcomes for explicit status queries.
 	received   [64]shared.P2PStatusUpdate
 	nextResult int
@@ -54,6 +56,7 @@ func NewAgentClient(serverURL, agentUID, agentToken, listenIP string, interval t
 		wakeup:     make(chan struct{}, 1),
 		progress:   make(map[int64]shared.P2PStatusUpdate),
 		pending:    make(map[int64]shared.P2PStatusUpdate),
+		unsaved:    make(map[int64]struct{}),
 		retryP2P:   make(chan struct{}, 1),
 	}
 }
@@ -294,10 +297,9 @@ func (a *AgentClient) rememberResult(st shared.P2PStatusUpdate) {
 
 // Called with p2pMu held. The channel is a fast path, never the sole copy.
 func (a *AgentClient) queueResult(st shared.P2PStatusUpdate) {
-	if a.resultDir != "" && a.pending[st.TransferID] != st {
-		if err := a.persistResult(st); err != nil {
-			log.Printf("[p2p] persist result %d: %v", st.TransferID, err)
-		}
+	_, unsaved := a.unsaved[st.TransferID]
+	if a.resultDir != "" && (unsaved || a.pending[st.TransferID] != st) {
+		a.savePending(st)
 	}
 	a.pending[st.TransferID] = st
 	env := shared.Envelope{Type: shared.MsgP2PStatus, Payload: st}
@@ -328,6 +330,9 @@ func (a *AgentClient) resendResults(conn *websocket.Conn, acknowledge bool) erro
 	a.p2pMu.Lock()
 	results := make([]shared.P2PStatusUpdate, 0, len(a.pending))
 	for _, st := range a.pending {
+		if _, unsaved := a.unsaved[st.TransferID]; unsaved {
+			a.savePending(st)
+		}
 		results = append(results, st)
 	}
 	a.p2pMu.Unlock()
@@ -345,15 +350,16 @@ func (a *AgentClient) writeResult(conn *websocket.Conn, st shared.P2PStatusUpdat
 	}
 	// A successful socket write is never sufficient to delete a disk record.
 	if !acknowledge && a.resultDir == "" {
-		a.ackResult(st.TransferID, st.Status)
+		a.ackResult(st.TransferID, st.Status, false)
 	}
 	return nil
 }
 
-func (a *AgentClient) ackResult(id int64, status string) {
+func (a *AgentClient) ackResult(id int64, status string, missing bool) {
 	a.p2pMu.Lock()
 	defer a.p2pMu.Unlock()
 	if st, ok := a.pending[id]; ok && st.Status == status {
+		delete(a.unsaved, id)
 		if a.resultDir != "" {
 			err := os.Remove(filepath.Join(a.resultDir, resultName(id)))
 			if err != nil && !os.IsNotExist(err) {
@@ -362,6 +368,13 @@ func (a *AgentClient) ackResult(id int64, status string) {
 			}
 		}
 		delete(a.pending, id)
+		if missing {
+			for i, cached := range a.received {
+				if cached.TransferID == id {
+					a.received[i] = shared.P2PStatusUpdate{}
+				}
+			}
+		}
 	}
 }
 
@@ -439,12 +452,12 @@ func (a *AgentClient) handleServerMessage(env shared.Envelope) {
 			return
 		}
 		switch ack.Outcome {
-		case "conflict", "ignored":
+		case "conflict", "ignored", "missing":
 			// The server recorded a different outcome. Retire only the
 			// report it explicitly processed, never another queued result.
-			a.ackResult(ack.TransferID, ack.Reported)
+			a.ackResult(ack.TransferID, ack.Reported, ack.Outcome == "missing")
 		case "", "saved", "duplicate":
-			a.ackResult(ack.TransferID, ack.Status)
+			a.ackResult(ack.TransferID, ack.Status, false)
 		}
 	case shared.MsgP2PCancel, shared.MsgP2PStatusQuery:
 		var req shared.P2PTransferRef
