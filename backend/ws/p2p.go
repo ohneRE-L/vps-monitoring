@@ -48,11 +48,12 @@ func (h *AgentHub) recordP2PStatus(ctx context.Context, ac *agentConn, st shared
 		var source, target, reporter int
 		var size, bytes int64
 		var hash, kind string
+		var cancelled bool
 		err := tx.QueryRow(ctx, `
 			SELECT source_server_id, target_server_id, status, coalesce(result_server_id,0),
-			       file_size, bytes_transferred, sha256, entry_type
+			       file_size, bytes_transferred, sha256, entry_type, cancel_requested_at IS NOT NULL
 			FROM file_transfers WHERE id=$1 AND $2 IN (source_server_id,target_server_id) FOR UPDATE
-		`, st.TransferID, ac.serverID).Scan(&source, &target, &ack.Status, &reporter, &size, &bytes, &hash, &kind)
+		`, st.TransferID, ac.serverID).Scan(&source, &target, &ack.Status, &reporter, &size, &bytes, &hash, &kind, &cancelled)
 		if errors.Is(err, pgx.ErrNoRows) {
 			// A row can also be invisible because this agent is not a party
 			// to the transfer. Only a confirmed absence retires the report.
@@ -87,6 +88,11 @@ func (h *AgentHub) recordP2PStatus(ctx context.Context, ac *agentConn, st shared
 			if ack.Status == st.Status && (st.Status != "completed" ||
 				(size == st.FileSize && bytes == st.BytesTransferred && hash == st.SHA256 && (st.EntryType == "" || kind == st.EntryType))) {
 				ack.Outcome = "duplicate"
+				return nil
+			}
+			if ac.serverID == source && cancelled {
+				// A late sender abort after cancellation says nothing about publication.
+				ack.Outcome = "ignored"
 				return nil
 			}
 			ack.Outcome = "conflict"

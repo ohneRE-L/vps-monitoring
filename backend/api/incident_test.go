@@ -810,6 +810,8 @@ func TestTransferApprovalWorkflow(t *testing.T) {
 	// Cascading deletion of a peer removes the transfer. Replays must be
 	// retired without inventing a saved status or a successful audit entry.
 	// Only the first of the three conflicting reports above triggers a query.
+	// A late sender abort for a cancelled transfer is ignored without a conflict.
+	report(src, shared.P2PStatusUpdate{TransferID: id, Status: "failed"}, "cancelled", "ignored")
 	read(dst, shared.MsgP2PStatusQuery)
 	src.Close()
 	<-closed
