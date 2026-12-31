@@ -68,11 +68,11 @@ func (a *AgentClient) Run(ctx context.Context) error {
 	if a.interval <= 0 || a.interval > 20*time.Second {
 		return fmt.Errorf("интервал сбора должен быть больше нуля и не превышать 20 секунд")
 	}
+	if err := recoverLocalSwaps(); err != nil {
+		return fmt.Errorf("recover P2P directories: %w", err)
+	}
 	if err := a.restoreResults(); err != nil {
 		return err
-	}
-	if err := recoverDirSwaps(a.resultDir); err != nil {
-		return fmt.Errorf("recover P2P directories: %w", err)
 	}
 	stopTraffic := a.traffic.start(ctx)
 	defer stopTraffic()
@@ -327,19 +327,6 @@ func (a *AgentClient) queueResult(st shared.P2PStatusUpdate) {
 	if a.reservedReplies > 0 && len(a.sendCh)+a.reservedReplies >= cap(a.sendCh) {
 		a.wakeResultRetry()
 		return
-	}
-	select {
-	case a.sendCh <- env:
-		return
-	default:
-	}
-	// Only replace obsolete progress. Preserve unrelated command replies.
-	select {
-	case old := <-a.sendCh:
-		if progress, ok := old.Payload.(shared.P2PStatusUpdate); !ok || progress.Status != "transferring" {
-			a.sendCh <- old
-		}
-	default:
 	}
 	select {
 	case a.sendCh <- env:

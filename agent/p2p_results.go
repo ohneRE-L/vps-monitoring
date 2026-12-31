@@ -105,16 +105,17 @@ func (a *AgentClient) retryPendingWrites() {
 }
 
 func (a *AgentClient) persistResult(st shared.P2PStatusUpdate) error {
-	data, err := json.Marshal(st)
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(a.resultDir, ".pending-*")
+	return writeState(filepath.Join(a.resultDir, resultName(st.TransferID)), st)
+}
+
+func writeState(path string, value any) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".pending-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	_, err = f.Write(data)
+	err = json.NewEncoder(f).Encode(value)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -124,10 +125,10 @@ func (a *AgentClient) persistResult(st shared.P2PStatusUpdate) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(f.Name(), filepath.Join(a.resultDir, resultName(st.TransferID))); err != nil {
+	if err := os.Rename(f.Name(), path); err != nil {
 		return err
 	}
-	return syncDir(a.resultDir)
+	return syncDir(dir)
 }
 
 // Linux requires syncing the directory to make the rename durable.

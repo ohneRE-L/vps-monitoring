@@ -294,6 +294,12 @@ func (m *MonitorWorker) RunChecks(ctx context.Context, onlyServerID int) {
 			} else {
 				status, latency, errMsg = executeCheck(c.checkType, c.target, c.port)
 			}
+			if status == "skipped" {
+				if _, err := m.pool.Exec(ctx, `UPDATE checks SET error_message=$2 WHERE id=$1`, c.id, errMsg); err != nil {
+					log.Printf("[checks] skipped service %d: %v", c.id, err)
+				}
+				return
+			}
 			tag, err := m.pool.Exec(ctx, `UPDATE checks SET status=$2,latency_ms=$3,error_message=$4,last_checked_at=now() WHERE id=$1`, c.id, status, latency, errMsg)
 			if err != nil || tag.RowsAffected() == 0 {
 				return

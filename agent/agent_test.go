@@ -95,6 +95,22 @@ func TestFileReplyReservation(t *testing.T) {
 	t.Fatal("file response missing")
 }
 
+func TestFullReplyQueueKeepsOrder(t *testing.T) {
+	client := NewAgentClient("", "", "", "", time.Second)
+	for i := 0; i < cap(client.sendCh); i++ {
+		client.sendCh <- shared.Envelope{Type: shared.MsgCommandResult, Payload: i}
+	}
+	client.reportP2P(shared.P2PStatusUpdate{TransferID: 71, Status: "completed"})
+	for i := 0; i < cap(client.sendCh); i++ {
+		if got := (<-client.sendCh).Payload; got != i {
+			t.Fatalf("reply %d reordered: got %v", i, got)
+		}
+	}
+	if client.pending[71].Status != "completed" || len(client.retryP2P) != 1 {
+		t.Fatal("terminal result was not scheduled for delivery")
+	}
+}
+
 func TestP2PIdleDeadline(t *testing.T) {
 	left, right := net.Pipe()
 	defer left.Close()

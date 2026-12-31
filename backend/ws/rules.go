@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5"
 )
 
 type Rule struct {
@@ -14,7 +14,9 @@ type Rule struct {
 	Delay     int     `json:"delay_sec"`
 }
 
-func Rules(ctx context.Context, pool *pgxpool.Pool, id int) (map[string]Rule, error) {
+func Rules(ctx context.Context, pool interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, id int) (map[string]Rule, error) {
 	rules := map[string]Rule{
 		"cpu":  {Metric: "cpu", Threshold: 90, Recovery: 90},
 		"ram":  {Metric: "ram", Threshold: 90, Recovery: 90},

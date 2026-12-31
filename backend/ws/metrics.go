@@ -32,7 +32,8 @@ func (h *AgentHub) recordTelemetry(ctx context.Context, ac *agentConn, serverNam
 	if t.Timestamp.After(now.Add(30 * time.Second)) {
 		return errors.New("agent clock is ahead of server")
 	}
-	sample := t.Timestamp.UTC().Format(time.RFC3339Nano)
+	t.Timestamp = t.Timestamp.UTC()
+	sample := t.Timestamp.Format(time.RFC3339Nano)
 	lock := h.statusLock(id)
 	lock.Lock()
 	defer lock.Unlock()
@@ -53,7 +54,7 @@ func (h *AgentHub) recordTelemetry(ctx context.Context, ac *agentConn, serverNam
 	// current status or close incidents raised by a newer sample.
 	fresh := now.Sub(t.Timestamp) <= 30*time.Second && t.Timestamp.After(previous.Timestamp)
 	err = pgx.BeginFunc(ctx, h.pool, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
+		tag, err := tx.Exec(ctx, `
 		INSERT INTO metrics (server_id,cpu_percent,load_avg_1,load_avg_5,load_avg_15,
 		mem_used_mb,mem_total_mb,mem_percent,swap_used_mb,swap_total_mb,
 		disk_used_gb,disk_total_gb,disk_percent,disk_read_mbps,disk_write_mbps,
@@ -63,16 +64,23 @@ func (h *AgentHub) recordTelemetry(ctx context.Context, ac *agentConn, serverNam
 			id, t.CPUPercent, t.LoadAvg1, t.LoadAvg5, t.LoadAvg15, t.MemUsedMB, t.MemTotalMB, t.MemPercent, t.SwapUsedMB, t.SwapTotalMB,
 			t.DiskUsedGB, t.DiskTotalGB, t.DiskPercent, t.DiskReadMBps, t.DiskWriteMBps, t.NetRxMBps, t.NetTxMBps,
 			int64(t.NetRxPackets), int64(t.NetTxPackets), t.ProcessCount, int64(t.UptimeSec), t.Timestamp, sample, !fresh, partitions)
-		if err != nil || !fresh {
+		if err != nil || (!fresh && tag.RowsAffected() == 1) {
 			return err
 		}
-		// A replay after a partial failure may already have a row. Only
-		// the newest unfinished sample can still affect live state.
-		err = tx.QueryRow(ctx, `SELECT NOT processed AND NOT EXISTS(
+		var unfinished, newest bool
+		err = tx.QueryRow(ctx, `SELECT NOT processed, NOT EXISTS(
 			SELECT FROM metrics WHERE server_id=$1 AND recorded_at>$3)
-			FROM metrics WHERE server_id=$1 AND sample_id=$2`, id, sample, t.Timestamp).Scan(&fresh)
-		if err != nil || !fresh {
+			FROM metrics WHERE server_id=$1 AND sample_id=$2 FOR UPDATE`, id, sample, t.Timestamp).Scan(&unfinished, &newest)
+		fresh = fresh && newest && unfinished
+		if err != nil || !unfinished {
 			return err
+		}
+		if !fresh && tag.RowsAffected() == 1 {
+			_, err := tx.Exec(ctx, `UPDATE metrics SET processed=true WHERE server_id=$1 AND sample_id=$2`, id, sample)
+			return err
+		}
+		if !fresh {
+			return recoverHistoricalSample(ctx, tx, serverName, t, sample)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE servers SET uptime_sec=$2,updated_at=now() WHERE id=$1`, id, int64(t.UptimeSec)); err != nil {
 			return err
@@ -122,6 +130,33 @@ func (h *AgentHub) incidentOpen(ctx context.Context, id int, key string) (bool, 
 
 func partitionRule(mount string) string {
 	return fmt.Sprintf("low_disk_%x", sha256.Sum256([]byte(mount)))[:41]
+}
+
+// Only an unfinished replay can create historical incidents. Commit the
+// evidence and the processed flag together, without changing live state.
+func recoverHistoricalSample(ctx context.Context, tx pgx.Tx, name string, t shared.TelemetryPayload, sample string) error {
+	rules, err := Rules(ctx, tx, t.ServerID)
+	if err != nil {
+		return err
+	}
+	err = eachResource(t, func(metric, key, severity, label string, value float64) error {
+		rule := rules[metric]
+		if value <= rule.Threshold || rule.Delay > 0 {
+			return nil
+		}
+		message := fmt.Sprintf("%s · %s %.1f%% при пороге %.1f%% · восстановлено из повторного замера", name, label, value, rule.Threshold)
+		_, err := tx.Exec(ctx, `INSERT INTO alerts(server_id,rule_name,severity,metric_value,threshold_value,message,status,created_at,resolved_at,snapshot)
+			SELECT $1,$2::varchar,$3,$4,$5,$6,'resolved',$7::timestamptz,$7,jsonb_build_object('telemetry',$8::jsonb)
+			WHERE NOT EXISTS (SELECT FROM alerts WHERE server_id=$1 AND rule_name=$2 AND
+				((created_at<=$7 AND coalesce(resolved_at,$7)>=$7) OR snapshot->'telemetry'->>'timestamp'=$9::text))`,
+			t.ServerID, key, severity, value, rule.Threshold, message, t.Timestamp, t, sample)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE metrics SET processed=true WHERE server_id=$1 AND sample_id=$2`, t.ServerID, sample)
+	return err
 }
 
 func (h *AgentHub) resourceAlerts(ctx context.Context, ac *agentConn, name string, t shared.TelemetryPayload, partitions map[string]float64) error {
@@ -180,26 +215,8 @@ func (h *AgentHub) resourceAlerts(ctx context.Context, ac *agentConn, name strin
 		warning = warning || state.active
 		return nil
 	}
-	if err := alert("cpu", "high_cpu", "warning", "Загрузка CPU", t.CPUPercent); err != nil {
+	if err := eachResource(t, alert); err != nil {
 		return err
-	}
-	if err := alert("ram", "high_ram", "warning", "Занято памяти", t.MemPercent); err != nil {
-		return err
-	}
-	root := t.DiskPercent
-	for _, d := range t.Disks {
-		mount := d.Mountpoint
-		if mount == "/" || strings.EqualFold(mount, "C:\\") {
-			root = max(root, d.UsedPercent)
-			continue
-		}
-		if mount == "" {
-			continue
-		}
-		key := partitionRule(mount)
-		if err := alert("disk", key, "critical", "Раздел "+mount, d.UsedPercent); err != nil {
-			return err
-		}
 	}
 	for key, state := range ac.thresholds {
 		if !strings.HasPrefix(key, "low_disk_") {
@@ -234,9 +251,30 @@ func (h *AgentHub) resourceAlerts(ctx context.Context, ac *agentConn, name strin
 		state.missing = t.DisksComplete
 		warning = true
 	}
-	if err := alert("disk", "low_disk", "critical", "Основной диск", root); err != nil {
-		return err
-	}
 	ac.warning.Store(warning)
 	return nil
+}
+
+func eachResource(t shared.TelemetryPayload, alert func(metric, key, severity, label string, value float64) error) error {
+	if err := alert("cpu", "high_cpu", "warning", "Загрузка CPU", t.CPUPercent); err != nil {
+		return err
+	}
+	if err := alert("ram", "high_ram", "warning", "Занято памяти", t.MemPercent); err != nil {
+		return err
+	}
+	root := t.DiskPercent
+	for _, d := range t.Disks {
+		mount := d.Mountpoint
+		if mount == "/" || strings.EqualFold(mount, "C:\\") {
+			root = max(root, d.UsedPercent)
+			continue
+		}
+		if mount == "" {
+			continue
+		}
+		if err := alert("disk", partitionRule(mount), "critical", "Раздел "+mount, d.UsedPercent); err != nil {
+			return err
+		}
+	}
+	return alert("disk", "low_disk", "critical", "Основной диск", root)
 }

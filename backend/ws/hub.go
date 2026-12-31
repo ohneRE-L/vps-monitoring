@@ -164,6 +164,7 @@ type AgentHub struct {
 	mu          sync.RWMutex
 	agents      map[int]*agentConn // serverID -> conn
 	pendingMu   sync.Mutex
+	nextRequest uint64
 	pending     map[string]chan shared.Envelope
 	latestMu    sync.RWMutex
 	latest      map[int]shared.TelemetryPayload
@@ -202,6 +203,7 @@ func (h *AgentHub) IsConnected(serverID int) bool {
 }
 
 var ErrTrafficUnsupported = errors.New("agent does not support destination counters")
+var ErrAgentBusy = errors.New("Очередь агента заполнена. Операция не запускалась")
 var ErrOutcomeUnknown = errors.New("Результат операции неизвестен. Проверьте состояние перед повтором")
 
 // SendRequest sends a synchronous request to an agent and waits for its correlated ResponseID.
@@ -219,11 +221,11 @@ func (h *AgentHub) SendRequest(ctx context.Context, serverID int, env shared.Env
 		return shared.Envelope{}, errors.New("Для этой операции обновите агент до версии 1.2")
 	}
 
-	reqID := fmt.Sprintf("%d-%d", serverID, time.Now().UnixNano())
-	env.RequestID = reqID
 	ch := make(chan shared.Envelope, 1)
-
 	h.pendingMu.Lock()
+	h.nextRequest++
+	reqID := fmt.Sprintf("%d-%d", serverID, h.nextRequest)
+	env.RequestID = reqID
 	h.pending[reqID] = ch
 	h.pendingMu.Unlock()
 
@@ -245,7 +247,7 @@ func (h *AgentHub) SendRequest(ctx context.Context, serverID int, env shared.Env
 	select {
 	case resp := <-ch:
 		if resp.Type == shared.MsgRequestBusy {
-			return shared.Envelope{}, errors.New("Очередь агента заполнена. Операция не запускалась")
+			return shared.Envelope{}, ErrAgentBusy
 		}
 		return resp, nil
 	case <-ac.done:

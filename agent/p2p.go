@@ -271,13 +271,17 @@ func storeAbsFile(targetPath string, src io.Reader, replace bool, verify func(in
 	return os.Link(tmpPath, targetPath)
 }
 
-func storeDirTar(ctx context.Context, targetPath string, src io.Reader, replace bool, verify func(int64) error, stateDir string) error {
+func storeDirTar(ctx context.Context, targetPath string, src io.Reader, replace bool, verify func(int64) error, outbox string, result shared.P2PStatusUpdate) error {
 	parent := filepath.Dir(targetPath)
 	tmpDir, err := os.MkdirTemp(parent, ".infrapulse-dir-*")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() {
+		if tmpDir != "" {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
 
 	root, err := os.OpenRoot(tmpDir)
 	if err != nil {
@@ -352,7 +356,10 @@ func storeDirTar(ctx context.Context, targetPath string, src io.Reader, replace 
 		}
 	}
 	_ = root.Close()
-	return swapDirAtomically(tmpDir, targetPath, replace, stateDir)
+	// Once publication begins, only the journal may decide which tree is safe to remove.
+	stage := tmpDir
+	tmpDir = ""
+	return swapDirAtomically(stage, targetPath, replace, outbox, result)
 }
 
 type countingReader struct {
@@ -409,14 +416,13 @@ func StartP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 	return startP2PReceiver(req, advertisedIP, reportFn, "")
 }
 
-func startP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn func(shared.P2PStatusUpdate), stateDir string) shared.P2PListenReady {
-	if req.Replace && stateDir == "" {
+func startP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn func(shared.P2PStatusUpdate), outbox string) shared.P2PListenReady {
+	if req.Replace && outbox == "" {
 		base, err := agentStateDir()
 		if err != nil {
 			return shared.P2PListenReady{TransferID: req.TransferID, Error: err.Error()}
 		}
-		stateDir = filepath.Join(base, "p2p-swaps")
-		if err := recoverDirSwaps(stateDir); err != nil {
+		if err := recoverDirSwaps(filepath.Join(base, "p2p-swaps")); err != nil {
 			return shared.P2PListenReady{TransferID: req.TransferID, Error: err.Error()}
 		}
 	}
@@ -541,14 +547,16 @@ func startP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 		}
 
 		hasher := sha256.New()
-		actualHash := ""
+		result := shared.P2PStatusUpdate{
+			TransferID: req.TransferID, Status: "completed", EntryType: kind,
+			FileSize: size, BytesTransferred: size, SHA256: expectedHash,
+		}
 		limited := io.TeeReader(io.LimitReader(reader, size+1), hasher)
 		verify := func(written int64) error {
 			if ctx.Err() != nil {
 				return errors.New("Передача отменена")
 			}
-			actualHash = hex.EncodeToString(hasher.Sum(nil))
-			if written != size || actualHash != expectedHash {
+			if written != size || hex.EncodeToString(hasher.Sum(nil)) != expectedHash {
 				return errors.New("Размер или SHA-256 данных не совпадает")
 			}
 			return nil
@@ -559,7 +567,7 @@ func startP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 				reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: "Путь назначения уже занят файлом"})
 				return
 			}
-			err = storeDirTar(ctx, targetAbs, limited, req.Replace, verify, stateDir)
+			err = storeDirTar(ctx, targetAbs, limited, req.Replace, verify, outbox, result)
 		} else {
 			if info, statErr := os.Lstat(targetAbs); statErr == nil && info.IsDir() {
 				reportFn(shared.P2PStatusUpdate{TransferID: req.TransferID, Status: "failed", EntryType: kind, Error: "Путь назначения уже занят каталогом"})
@@ -582,14 +590,7 @@ func startP2PReceiver(req shared.P2PListenRequest, advertisedIP string, reportFn
 			return
 		}
 
-		reportFn(shared.P2PStatusUpdate{
-			TransferID:       req.TransferID,
-			Status:           "completed",
-			EntryType:        kind,
-			FileSize:         size,
-			BytesTransferred: size,
-			SHA256:           actualHash,
-		})
+		reportFn(result)
 		_, _ = conn.Write([]byte("OK\n"))
 	}()
 

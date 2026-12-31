@@ -129,6 +129,51 @@ func TestIncidentAndSession(t *testing.T) {
 	if incident.Status != "resolved" || incident.ResolvedAt == nil {
 		t.Fatal("missing recovery")
 	}
+	// A persisted but unfinished peak can arrive after a newer healthy sample.
+	peak := time.Now().UTC().Add(-40 * time.Second)
+	if _, err := pool.Exec(ctx, `INSERT INTO metrics(server_id, recorded_at, sample_id, cpu_percent, processed)
+		VALUES(1,$1,$2,98,false)`, peak, peak.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	sample.Timestamp, sample.CPUPercent = peak, 98
+	send()
+	send()
+	sample.Timestamp = peak.Add(-time.Second)
+	send()
+	var events, unfinished int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM alerts WHERE rule_name='high_cpu' AND status='resolved'),
+		(SELECT count(*) FROM metrics WHERE NOT processed)`).Scan(&events, &unfinished); err != nil || events != 2 || unfinished != 0 {
+		t.Fatalf("historical replay: incidents=%d unfinished=%d (%v)", events, unfinished, err)
+	}
+	if latest, ok := hub.LatestTelemetry(1); !ok || latest.CPUPercent != 60 {
+		t.Fatal("old sample replaced live telemetry")
+	}
+	// Requests to the same agent must remain correlated even when replies
+	// arrive in the opposite order.
+	replies := make(chan bool, 3)
+	for _, command := range []string{"a", "b", "c"} {
+		go func() {
+			resp, err := hub.SendRequest(ctx, 1, shared.Envelope{Type: shared.MsgExecCommand, Payload: command}, 3*time.Second)
+			replies <- err == nil && resp.Payload == command
+		}()
+	}
+	var requests [3]shared.Envelope
+	for i := range requests {
+		if err := conn.ReadJSON(&requests[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := len(requests) - 1; i >= 0; i-- {
+		requests[i].Type = shared.MsgCommandResult
+		if err := conn.WriteJSON(requests[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range requests {
+		if !<-replies {
+			t.Fatal("lost or misrouted reply")
+		}
+	}
 	call(s.HandleUpdateUser, "1", `{"is_active":false}`, 409)
 	call(s.HandleUpdateUser, "1", `{"role":"Viewer"}`, 409)
 	call(s.HandleMe, "", "", 200)

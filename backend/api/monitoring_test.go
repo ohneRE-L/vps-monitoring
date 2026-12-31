@@ -173,6 +173,21 @@ func TestMonitoring(t *testing.T) {
 			}
 		}
 	})
+	t.Run("skipped service check preserves previous result", func(t *testing.T) {
+		exec(t, `INSERT INTO servers(id,name,ip_address) VALUES (2,'services','127.0.0.1');
+			INSERT INTO checks(server_id,check_type,target,port,status,latency_ms)
+			VALUES (2,'service','example',0,'ok',7),(2,'service','broken',0,'fail',8);
+			INSERT INTO alerts(server_id,rule_name,message)
+			SELECT 2,'check_'||id,'down' FROM checks WHERE target='broken'`)
+		worker.SetServiceRunner(func(context.Context, int, string) (string, float64, string) {
+			return "skipped", 0, "busy"
+		})
+		worker.SetStatusUpdater(func(context.Context, int) string { return "warning" })
+		worker.RunChecks(ctx, 2)
+		count(t, "SELECT count(*) FROM checks WHERE error_message='busy' AND ((status='ok' AND latency_ms=7) OR (status='fail' AND latency_ms=8))", 2)
+		count(t, "SELECT count(*) FROM alerts WHERE starts_with(rule_name, 'check_') AND resolved_at IS NULL", 1)
+		exec(t, "DELETE FROM servers WHERE id=2")
+	})
 	t.Run("open incidents survive history pagination", func(t *testing.T) {
 		trigger := func(active bool) { worker.TriggerAlert(ctx, 1, "high_ram", "warning", 94, 90, "high memory", active) }
 		worker.TriggerAlert(ctx, 1, "agent_offline", "critical", 0, 1, "offline", true)

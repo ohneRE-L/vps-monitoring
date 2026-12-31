@@ -128,7 +128,13 @@ func TestP2PDirectoryRecovery(t *testing.T) {
 		}
 		base := os.Getenv("AGENT_STATE_DIR")
 		s := dirSwap{Target: filepath.Join(base, "target"), Stage: filepath.Join(base, ".infrapulse-dir-test")}
-		if err := s.save(client.resultDir); err != nil {
+		state := client.resultDir
+		if phase == "published" {
+			state = filepath.Join(base, "p2p-swaps")
+			s.Outbox = filepath.Base(client.resultDir)
+			s.Result = &shared.P2PStatusUpdate{TransferID: 81, Status: "completed", EntryType: "dir", FileSize: 3, BytesTransferred: 3}
+		}
+		if err := s.save(state); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Rename(s.Target, s.backup()); err != nil {
@@ -141,7 +147,7 @@ func TestP2PDirectoryRecovery(t *testing.T) {
 		}
 		os.Exit(23)
 	}
-	for _, phase := range []string{"interrupted", "published"} {
+	for _, phase := range []string{"interrupted", "published", "recreated"} {
 		t.Run(phase, func(t *testing.T) {
 			base := t.TempDir()
 			t.Setenv("AGENT_STATE_DIR", base)
@@ -160,19 +166,46 @@ func TestP2PDirectoryRecovery(t *testing.T) {
 				t.Fatalf("child did not reach %s: %v %s", phase, err, output)
 			}
 			client := NewAgentClient("", "receiver", "test", "", time.Second)
+			if err := client.restoreResults(); err != nil {
+				t.Fatal(err)
+			}
+			legacyJournal := s.journal(client.resultDir)
+			if phase == "interrupted" {
+				client.serverURL = "ws://localhost:8091/ws/agent"
+			}
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
+			if phase == "recreated" {
+				if err := os.Mkdir(s.Target, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := client.Run(ctx); err == nil {
+					t.Fatal("expected a recovery conflict")
+				}
+				for dir, want := range map[string]string{s.backup(): "old", s.Stage: "new"} {
+					if data, err := os.ReadFile(filepath.Join(dir, "data")); err != nil || string(data) != want {
+						t.Fatalf("lost %s: %q, %v", dir, data, err)
+					}
+				}
+				if _, err := os.Stat(legacyJournal); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
 			if err := client.Run(ctx); err != nil {
 				t.Fatal(err)
 			}
 			want := "old"
 			if phase == "published" {
 				want = "new"
+				if client.pending[81].Status != "completed" {
+					t.Fatal("published directory lost its result")
+				}
 			}
 			if data, err := os.ReadFile(filepath.Join(s.Target, "data")); err != nil || string(data) != want {
 				t.Fatalf("expected %s, got %q: %v", want, data, err)
 			}
-			for _, path := range []string{s.journal(client.resultDir), s.backup(), s.Stage} {
+			for _, path := range []string{legacyJournal, s.journal(filepath.Join(base, "p2p-swaps")), s.backup(), s.Stage} {
 				if _, err := os.Stat(path); !os.IsNotExist(err) {
 					t.Fatalf("leftover %s: %v", path, err)
 				}

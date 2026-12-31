@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -139,10 +140,24 @@ func main() {
 			return "fail", 0, "invalid service name"
 		}
 		start := time.Now()
-		resp, err := agentHub.SendRequest(ctx, serverID, shared.Envelope{
+		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		request := shared.Envelope{
 			Type:    shared.MsgExecCommand,
 			Payload: shared.ExecCommandRequest{Role: "monitor", Command: "systemctl is-active " + serviceName, TimeoutSec: 10},
-		}, 12*time.Second)
+		}
+		resp, err := agentHub.SendRequest(ctx, serverID, request, 12*time.Second)
+		if errors.Is(err, ws.ErrAgentBusy) {
+			select {
+			case <-ctx.Done():
+				return "skipped", 0, "Проверка пропущена: агент занят"
+			case <-time.After(100 * time.Millisecond):
+			}
+			resp, err = agentHub.SendRequest(ctx, serverID, request, 2*time.Second)
+			if err != nil {
+				return "skipped", 0, "Проверка пропущена: " + err.Error()
+			}
+		}
 		lat := float64(time.Since(start).Milliseconds())
 		if err != nil {
 			return "fail", lat, err.Error()
